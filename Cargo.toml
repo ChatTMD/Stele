@@ -9,6 +9,8 @@ include = [
     "Cargo.lock",
     "README.md",
     "assets/stele.png",
+    "assets/list.png",
+    "assets/overview.png",
     "assets/folders.png",
     "assets/files.png",
     "src/main.rs",

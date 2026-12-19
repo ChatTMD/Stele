@@ -14,7 +14,7 @@ function Get-SteleSourceFiles {
     if (!$include.Success) { throw 'Missing source allowlist in Cargo.toml.' }
     $files = foreach ($entry in $include.Groups[1].Value.Split(',')) {
         if (!$entry.Trim()) { continue }
-        if ($entry.Trim() -cnotmatch '^"(Cargo\.toml|Cargo\.lock|README\.md|assets/(?:stele|folders|files)\.png|(?:src|scripts)/(?:[a-z_]+/)*[a-z_-]+\.(?:rs|ps1|cmd))"$') {
+        if ($entry.Trim() -cnotmatch '^"(Cargo\.toml|Cargo\.lock|README\.md|assets/(?:stele|list|overview|folders|files)\.png|(?:src|scripts)/(?:[a-z_]+/)*[a-z_-]+\.(?:rs|ps1|cmd))"$') {
             throw "Unexpected source entry: $entry"
         }
         $name = $Matches[1]
