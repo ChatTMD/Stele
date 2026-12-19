@@ -1,0 +1,83 @@
+[package]
+name = "stele"
+version = "0.1.0"
+edition = "2024"
+description = "Manage Windows updates, installed software and local account connections"
+repository = "https://github.com/ChatTMD/Stele"
+include = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "src/main.rs",
+    "src/accounts.rs",
+    "src/accounts/browser.rs",
+    "src/system.rs",
+    "src/ui.rs",
+    "src/ui/dialog.rs",
+    "src/ui/disk.rs",
+    "src/ui/dropdown.rs",
+    "src/ui/files.rs",
+    "src/ui/files/folders.rs",
+    "src/ui/file_watch.rs",
+    "src/ui/startup.rs",
+    "src/startup.ps1",
+    "src/ui/frame.rs",
+    "src/ui/menu.rs",
+    "src/ui/motion.rs",
+    "src/ui/popup_motion.rs",
+    "src/ui/shadow.rs",
+    "src/ui/scroll.rs",
+    "src/uninstall.rs",
+    "src/uninstall/portable.rs",
+    "src/uninstall/storage.rs",
+    "src/update.rs",
+    "src/install_update.ps1",
+    "src/visuals.rs",
+    "src/register_resume.ps1",
+    "src/resume_update.ps1",
+    "scripts/build.ps1",
+    "scripts/icon.ps1",
+    "scripts/mingw-link.cmd",
+]
+
+[dependencies]
+json = "0.12"
+semver = "1"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
