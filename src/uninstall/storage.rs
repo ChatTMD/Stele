@@ -1,6 +1,7 @@
 //! Additional usage is read-only accounting. It must never provide uninstall targets.
 use super::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Directory {
@@ -82,7 +83,7 @@ fn capcut_dirs(product: &str, catalog: &mut portable::Catalog) -> Vec<PathBuf> {
         let user = PathBuf::from(local).join(product).join("User Data");
         let config = user.join("Config");
         if local_directory(&config, 2) {
-            catalog.watch_data(&config, false);
+            catalog.watch_config(&config);
             let file = config.join("globalSetting");
             if fs::symlink_metadata(&file).is_ok_and(|m| {
                 m.is_file() && m.len() < 1024 * 1024 && m.file_attributes() & REPARSE_POINT == 0
@@ -204,7 +205,88 @@ fn eligible(path: &Path) -> bool {
         && local_directory(path, depth)
 }
 
-pub(crate) fn populate(apps: &[App], catalog: &mut portable::Catalog) {
+// A refresh triggered by one application must not walk all other caches.
+// Never carry measurements across a missing notification or replacement root.
+#[derive(Clone, Default)]
+pub(crate) struct SizeCache(HashMap<PathBuf, Measurement>);
+
+#[derive(Clone)]
+struct Measurement {
+    watch: Arc<portable::Watch>,
+    identity: Option<(u32, u64)>,
+    bytes: Option<u64>,
+}
+
+fn directory_id(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            != FILE_ATTRIBUTE_DIRECTORY
+    {
+        return None;
+    }
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    (index != 0).then_some((info.dwVolumeSerialNumber, index))
+}
+
+impl SizeCache {
+    pub(super) fn changed(&self) -> bool {
+        self.0.values().any(|entry| entry.watch.changed())
+    }
+
+    fn measure(&mut self, paths: &[&Path], previous: &Self, budget: Duration) -> Vec<Option<u64>> {
+        let mut results = vec![None; paths.len()];
+        let mut pending = Vec::new();
+        for (i, &path) in paths.iter().enumerate() {
+            // Arm this worker's watch before consulting the previous one, so
+            // changes during handover still trigger a subsequent refresh.
+            if let Some(watch) = portable::watch_data(path, true) {
+                let identity = directory_id(path);
+                let bytes = previous
+                    .0
+                    .get(path)
+                    .filter(|old| {
+                        identity.is_some() && identity == old.identity && !old.watch.changed()
+                    })
+                    .and_then(|old| old.bytes);
+                self.0.insert(
+                    path.to_owned(),
+                    Measurement {
+                        watch: Arc::new(watch),
+                        identity,
+                        bytes,
+                    },
+                );
+                results[i] = bytes;
+            }
+            if results[i].is_none() {
+                pending.push(i);
+            }
+        }
+        let sizes = directory_sizes(
+            pending.iter().map(|&i| paths[i]),
+            Instant::now() + budget,
+            budget,
+        );
+        for (i, size) in pending.into_iter().zip(sizes) {
+            results[i] = size;
+            if let Some(entry) = self.0.get_mut(paths[i]) {
+                entry.bytes = size;
+            }
+        }
+        results
+    }
+}
+
+pub(crate) fn populate(apps: &[App], catalog: &mut portable::Catalog, previous: &SizeCache) {
     let mut paths = HashMap::<Id, Vec<PathBuf>>::new();
     for app in apps.iter().filter(|a| !a.portable()) {
         let mut candidates = candidates(app, catalog);
@@ -237,16 +319,13 @@ pub(crate) fn populate(apps: &[App], catalog: &mut portable::Catalog) {
             {
                 continue;
             }
-            catalog.watch_data(dir, true);
             jobs.push((id, dir));
         }
     }
-    let budget = Duration::from_secs(8);
-    let sizes = directory_sizes(
-        jobs.iter().map(|(_, path)| path.as_path()),
-        Instant::now() + budget,
-        budget,
-    );
+    let dirs: Vec<_> = jobs.iter().map(|(_, path)| path.as_path()).collect();
+    let sizes = catalog
+        .sizes
+        .measure(&dirs, previous, Duration::from_secs(8));
     for ((id, path), size) in jobs.into_iter().zip(sizes) {
         if let Some(bytes) = size {
             catalog.data.entry(id.clone()).or_default().push(Directory {
@@ -264,6 +343,72 @@ pub(crate) fn populate(apps: &[App], catalog: &mut portable::Catalog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_sizes_require_live_watches_and_matching_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "stele-size-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let a = root.join("a");
+        let b = root.join("b");
+        let nested = a.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(nested.join("x"), [0; 35]).unwrap();
+        fs::write(b.join("y"), [0; 91]).unwrap();
+        {
+            let paths = [a.as_path(), b.as_path()];
+            let mut original = SizeCache::default();
+            let budget = Duration::from_secs(2);
+            let expected = [Some(35), Some(91)];
+            assert_eq!(
+                original.measure(&paths, &SizeCache::default(), budget),
+                expected
+            );
+            // A zero deadline cannot produce a fresh measurement.
+            let mut unchanged = SizeCache::default();
+            assert_eq!(
+                unchanged.measure(&paths, &original, Duration::ZERO),
+                expected
+            );
+            fs::write(nested.join("extra"), [0; 19]).unwrap();
+            for _ in 0..100 {
+                if unchanged.changed() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(unchanged.changed());
+            assert_eq!(
+                SizeCache::default().measure(&paths, &unchanged, Duration::ZERO),
+                [None, Some(91)]
+            );
+            let mut refreshed = SizeCache::default();
+            assert_eq!(
+                refreshed.measure(&paths, &unchanged, budget),
+                [Some(54), Some(91)]
+            );
+            // A replaced directory or a missing watch must force a fresh count.
+            refreshed.0.get_mut(&a).unwrap().identity = directory_id(&b);
+            refreshed.0.remove(&b);
+            assert_eq!(
+                SizeCache::default().measure(&paths, &refreshed, Duration::ZERO),
+                [None, None]
+            );
+        }
+        fs::remove_file(nested.join("extra")).unwrap();
+        fs::remove_file(nested.join("x")).unwrap();
+        fs::remove_file(b.join("y")).unwrap();
+        for path in [nested, a, b, root] {
+            fs::remove_dir(path).unwrap();
+        }
+    }
+
     #[test]
     fn totals_do_not_cross_drive_boundaries() {
         let mut app = sample_app("Demo", 'D', Some(100));

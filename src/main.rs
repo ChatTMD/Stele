@@ -1,4 +1,6 @@
-#![windows_subsystem = "windows"]
+// The VS Code run-without-debugging launcher waits for a console target.
+// The release executable must remain a windowed application.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
 mod system;
@@ -11,6 +13,8 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         None => return launch(),
+        #[cfg(debug_assertions)]
+        Some("--vscode-preview") if args.next().is_none() => return launch(),
         Some(command @ ("--pause-updates" | "--reschedule-updates" | "--change-windows-pause")) => {
             match args.next().and_then(|n| n.to_str()?.parse::<u32>().ok()) {
                 Some(days) if args.next().is_none() => {

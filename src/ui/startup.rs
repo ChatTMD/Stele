@@ -504,9 +504,9 @@ impl Ui {
             }
             p.text(
                 left,
-                l.footer() - 68,
+                l.detail_top(),
                 l.width,
-                26,
+                DETAIL_LINE,
                 &tags.join("   /   "),
                 14,
                 600,
@@ -515,9 +515,9 @@ impl Ui {
             );
             p.text(
                 left,
-                l.footer() - 42,
+                l.detail_top() + DETAIL_LINE,
                 l.width,
-                22,
+                DETAIL_LINE,
                 &e.command,
                 12,
                 400,
@@ -527,9 +527,9 @@ impl Ui {
         } else if report.is_some() {
             p.text(
                 left,
-                l.footer() - 68,
+                l.detail_top(),
                 l.width,
-                36,
+                2 * DETAIL_LINE,
                 if report.as_ref().unwrap().partial {
                     "未找到匹配项，部分来源未读取"
                 } else {
@@ -620,7 +620,7 @@ impl Ui {
         {
             p.text_in(
                 rect(p.px(c[i]), b.top, p.px(c[i + 1] - 6), b.bottom),
-                if value.is_empty() { "—" } else { value },
+                value,
                 if i == 0 { 13 } else { 12 },
                 400,
                 *tint,

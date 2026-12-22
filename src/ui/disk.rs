@@ -1,6 +1,6 @@
 use super::*;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    DISK_SPACE_INFORMATION, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
 };
 
 pub(super) const DRIVE_WIDTH: i32 = 200;
@@ -13,8 +13,11 @@ const COLORS: [u32; 4] = [
 ];
 const SOFTWARE: u32 = COLORS[0];
 pub(super) const LARGE: u32 = COLORS[1];
-const OTHER: u32 = COLORS[2];
-const FREE: u32 = COLORS[3];
+pub(super) const OTHER: u32 = COLORS[2];
+const FREE_LABEL: u32 = COLORS[3];
+const FREE_TRACK: u32 = gray(109);
+const RESERVED: u32 = rgb(86, 143, 255);
+const CAPACITY_LABELS: [&str; 5] = ["软件", "文件", "预留", "未统计", "可用"];
 
 // Clip a single rounded track so segment widths stay proportional even for tiny shares.
 fn meter(p: &Paint, b: RECT, parts: &[(f64, u32)]) {
@@ -43,12 +46,9 @@ fn meter(p: &Paint, b: RECT, parts: &[(f64, u32)]) {
 
 pub(super) const LIST_WIDTH: i32 = 82;
 pub(super) const MAP_WIDTH: i32 = LIST_WIDTH;
-pub(super) const ZOOM_TICK: usize = 0x741;
-pub(super) const FILE_TICK: usize = 0x742;
-// File hit targets in the overview do not share indices with the app legend.
-pub(super) const FILE_ROW: usize = 1 << 30;
-const ZOOM_MS: f32 = 320.;
-const MAP_PAD: i32 = 12;
+const MAP_PAD: i32 = 10;
+const MAP_TICK: usize = 0x741;
+const MAP_DURATION: f32 = 320.;
 const TILE_INSET: i32 = 1;
 pub(super) const MODES_WIDTH: i32 = LIST_WIDTH + MAP_WIDTH;
 
@@ -57,9 +57,102 @@ pub(super) struct Drive {
     pub letter: char,
     pub total: u64,
     pub free: u64,
+    pub reserved: u64,
+    pub recycled: Option<u64>,
+}
+
+impl Drive {
+    fn label(&self) -> String {
+        format!("{} 盘：{}", self.letter, bytes(self.total))
+    }
+
+    pub(super) fn bin_path(self) -> PathBuf {
+        PathBuf::from(format!(r"{}:\$Recycle.Bin", self.letter))
+    }
+
+    pub(super) fn confirm_empty(self, hwnd: HWND) -> bool {
+        let Some(size) = self.recycled.filter(|&n| n > 0) else {
+            return false;
+        };
+        let prompt = format!(
+            "清空 {} 盘的回收站？\n\n将永久删除其中的所有项目（{}），无法从回收站还原。其他磁盘不受影响。",
+            self.letter,
+            bytes(size)
+        );
+        message_box(hwnd, &prompt, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES
+    }
+
+    fn empty_bin_with(
+        self,
+        query: impl Fn(&[u16]) -> Option<u64>,
+        empty: impl FnOnce(&[u16]) -> i32,
+    ) -> Result<(), String> {
+        // An empty or null root would affect every drive. Derive the root
+        // only from the drive captured before opening the confirmation.
+        if !self.letter.is_ascii_uppercase() || self.recycled.unwrap_or(0) == 0 {
+            return Err("无法确认要清空的回收站".into());
+        }
+        let root = wide(&format!("{}:\\", self.letter));
+        let Some(bytes) = query(&root) else {
+            return Err(format!("无法读取 {} 盘的回收站", self.letter));
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        if Some(bytes) != self.recycled {
+            return Err("回收站占用已变化，请重新确认".into());
+        }
+        let hr = empty(&root);
+        if hr < 0 {
+            return Err(format!("未能清空 {} 盘的回收站（0x{hr:08X}）", self.letter));
+        }
+        match query(&root) {
+            Some(0) => (),
+            Some(_) => {
+                return Err(format!(
+                    "{} 盘的回收站仍有内容，请打开回收站查看",
+                    self.letter
+                ));
+            }
+            None => return Err(format!("无法核实 {} 盘的回收站是否已清空", self.letter)),
+        }
+        Ok(())
+    }
+}
+
+fn bin_size(root: &[u16]) -> Option<u64> {
+    use windows_sys::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
+    let mut bin = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut bin) } == 0)
+        .then_some(bin.i64Size.max(0) as u64)
+}
+
+// GetDiskSpaceInformationW is optional on older Windows 10 builds.
+// Query allocation units, never infer reserved storage from unreadable paths.
+fn reserved_bytes(path: &[u16]) -> u64 {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    type Query = unsafe extern "system" fn(*const u16, *mut DISK_SPACE_INFORMATION) -> i32;
+    unsafe {
+        let kernel = GetModuleHandleW(windows_sys::core::w!("kernel32.dll"));
+        let Some(proc) = GetProcAddress(kernel, c"GetDiskSpaceInformationW".as_ptr().cast()) else {
+            return 0;
+        };
+        let query: Query = std::mem::transmute(proc);
+        let mut info = DISK_SPACE_INFORMATION::default();
+        if query(path.as_ptr(), &mut info) < 0 {
+            return 0;
+        }
+        info.TotalReservedAllocationUnits
+            .saturating_mul(u64::from(info.SectorsPerAllocationUnit))
+            .saturating_mul(u64::from(info.BytesPerSector))
+    }
 }
 
 pub(super) fn drives() -> Vec<Drive> {
+    let com = system::shell_apartment();
     let mask = unsafe { GetLogicalDrives() };
     ('A'..='Z')
         .enumerate()
@@ -78,10 +171,15 @@ pub(super) fn drives() -> Vec<Drive> {
                     return None;
                 }
             }
+            // The shell tracks the current user's bin per volume. Reading this
+            // total avoids walking an entire recycled tree again after a move.
+            let recycled = com.as_ref().ok().and_then(|_| bin_size(&path));
             Some(Drive {
                 letter,
+                recycled,
                 total,
                 free: free.min(total),
+                reserved: reserved_bytes(&path).min(total.saturating_sub(free)),
             })
         })
         .collect()
@@ -92,23 +190,74 @@ pub(super) struct View {
     pub active: Cell<bool>,
     pub pill: motion::Pill,
     pub scope: motion::Pill,
-    pub zoom: Cell<bool>,
-    pub stretch: motion::Transition,
+    pub all: Cell<bool>,
+    transition: motion::Transition,
+    origins: RefCell<HashMap<files::ItemKey, RECT>>,
+    pub drive_estimate: Cell<u64>,
     pub backgrounds: RefCell<HashMap<uninstall::Id, Option<visuals::IconBlur>>>,
+    bin_background: RefCell<Option<visuals::IconBlur>>,
     pub hot: Cell<Option<usize>>,
-    pub file_region: Cell<Option<RECT>>,
     pressed: Cell<Option<usize>>,
     drives: RefCell<Vec<Drive>>,
     pub areas: RefCell<Vec<(usize, RECT)>>,
+    frame: RefCell<Option<MapFrame>>,
     pub estimate: Cell<u64>,
     pub known_sizes: Cell<usize>,
 }
 
-impl View {
-    pub fn reset_zoom(&self) {
-        self.zoom.set(false);
-        self.stretch.reset();
+// Retain one settled, non-interactive map. Its pixels and hit rectangles
+// share the same lifetime and are discarded together on a data change.
+struct MapFrame {
+    bitmap: HBITMAP,
+    key: (i32, i32, i32, Drive, u64),
+    areas: Vec<(usize, RECT)>,
+}
+
+impl Drop for MapFrame {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.bitmap);
+        }
     }
+}
+
+impl View {
+    pub fn reset_stock_icons(&self) {
+        visuals::reset_stock_icons();
+        self.bin_background.take();
+        self.discard_frame();
+    }
+
+    fn recycle_background(
+        &self,
+        tile: &files::Tile,
+    ) -> Option<std::cell::Ref<'_, visuals::IconBlur>> {
+        if !tile.is_recycle_bin() {
+            return None;
+        }
+        if self.bin_background.borrow().is_none() {
+            // Sample the same Shell icon as the list, over a neutral surface.
+            // Resolve it outside the cache borrow since Shell can dispatch messages.
+            let blur = unsafe {
+                visuals::IconBlur::new(|dc| {
+                    fill(dc, rect(0, 0, 16, 16), PANEL);
+                    tile.draw_icon(dc, 0, 0, 16, TEXT);
+                })
+            };
+            self.bin_background.replace(blur);
+        }
+        std::cell::Ref::filter_map(self.bin_background.borrow(), Option::as_ref).ok()
+    }
+
+    pub fn discard_frame(&self) {
+        self.frame.take();
+    }
+
+    pub fn invalidate_map(&self, map: HWND) {
+        self.discard_frame();
+        motion::reset_colors(map);
+    }
+
     pub fn search_width(&self, l: Layout) -> i32 {
         l.width
             - MODES_WIDTH
@@ -126,16 +275,12 @@ impl Layout {
         self.left() + MAP_PAD
     }
 
-    pub(super) fn map_right(self, files: bool) -> i32 {
-        (if files {
-            self.right()
-        } else {
-            self.legend_left()
-        }) - MAP_PAD
+    pub(super) fn map_right(self) -> i32 {
+        self.legend_left() - MAP_PAD
     }
 
     pub(super) fn legend_left(self) -> i32 {
-        self.right() - (self.width * 38 / 100).clamp(224, 330)
+        self.right() - (self.width * 31 / 100).clamp(244, 326)
     }
 
     fn meter_bounds(self, paint: &Paint) -> RECT {
@@ -143,7 +288,7 @@ impl Layout {
         rect(
             paint.px(self.map_left()) + inset,
             paint.px(TABLE_TOP + 29),
-            paint.px(self.map_right(false)) - inset,
+            paint.px(self.map_right()) - inset,
             paint.px(TABLE_TOP + 35),
         )
     }
@@ -153,6 +298,26 @@ pub(super) fn bytes(n: u64) -> String {
     for (bits, unit) in [(40, "TB"), (30, "GB"), (20, "MB"), (10, "KB")] {
         if n >= 1 << bits {
             return format!("{:.1} {unit}", n as f64 / (1u64 << bits) as f64);
+        }
+    }
+    format!("{n} B")
+}
+
+// Match the truncated, three significant digits in Explorer's Size field.
+pub(super) fn file_size(n: u64) -> String {
+    for (bits, unit) in [(40, "TB"), (30, "GB"), (20, "MB"), (10, "KB")] {
+        if n >= 1 << bits {
+            let whole = n >> bits;
+            let precision = if whole < 10 {
+                2
+            } else if whole < 100 {
+                1
+            } else {
+                0
+            };
+            let factor = 10u64.pow(precision as u32);
+            let truncated = ((u128::from(n) * u128::from(factor)) >> bits) as u64;
+            return format!("{:.*} {unit}", precision, truncated as f64 / factor as f64);
         }
     }
     format!("{n} B")
@@ -175,7 +340,7 @@ struct Usage {
 }
 impl Usage {
     fn new(d: Drive, estimate: f64) -> Self {
-        let used = (d.total - d.free) as f64;
+        let used = (d.total - d.free).saturating_sub(d.reserved) as f64;
         let apps = estimate.min(used);
         Self {
             apps,
@@ -183,11 +348,132 @@ impl Usage {
             factor: if estimate > used { used / estimate } else { 1. },
         }
     }
+
+    // The legend, meter and whole-drive map share the same capacity budget.
+    fn parts(&self, d: Drive, file_bytes: f64) -> [(f64, u32); 5] {
+        let files = file_bytes.min(self.other);
+        [
+            (self.apps, SOFTWARE),
+            (files, LARGE),
+            (d.reserved as f64, RESERVED),
+            (self.other - files, OTHER),
+            (d.free as f64, FREE_TRACK),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Capacity {
+    Reserved = 2,
+    Unaccounted,
+    Free,
+}
+
+impl Capacity {
+    pub fn label(self) -> &'static str {
+        CAPACITY_LABELS[self as usize]
+    }
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Reserved => RESERVED,
+            Self::Unaccounted => OTHER,
+            Self::Free => FREE_TRACK,
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Reserved => "Windows 为系统维护和更新预留的空间",
+            Self::Unaccounted => "已用空间中尚未归入软件、文件或系统预留的部分",
+            Self::Free => "当前磁盘可用于存放文件和安装软件的剩余空间",
+        }
+    }
+}
+
+fn overview_layout(
+    tiles: &[files::Tile],
+    parts: &[(f64, u32); 5],
+    bounds: RECT,
+    rows: &mut Vec<(usize, RECT)>,
+) {
+    // The three capacity rows already represent exact disk shares. Only
+    // software and files may need scaling when estimates overlap.
+    let mut totals = [0_f64; 2];
+    for tile in tiles.iter().filter(|t| t.capacity.is_none()) {
+        totals[usize::from(tile.app.is_none())] += tile.bytes as f64;
+    }
+    let mut weights = Vec::with_capacity(tiles.len());
+    for (i, tile) in tiles.iter().enumerate() {
+        let amount = if tile.capacity.is_some() {
+            tile.bytes as f64
+        } else {
+            let group = usize::from(tile.app.is_none());
+            tile.bytes as f64 * (parts[group].0 / totals[group].max(1.))
+        };
+        if amount > 0. {
+            weights.push((i, amount));
+        }
+    }
+    weights.sort_by(|a, b| b.1.total_cmp(&a.1));
+    divide(&weights, bounds, rows);
+}
+
+fn capacity_label(p: &Paint, r: RECT, tile: &files::Tile, ink: u32, total: u64) {
+    let pad = p.px(TILE_INSET);
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w < p.px(30) || h < p.px(16) {
+        return;
+    }
+    let wide = w >= p.px(145);
+    let lines = if !wide && w >= p.px(46) && h >= p.px(51) {
+        3
+    } else if w >= p.px(46) && h >= p.px(36) {
+        2
+    } else {
+        1
+    };
+    let step = p.px(if h >= p.px(74) { 22 } else { 16 });
+    let top = (r.top + r.bottom - step * lines) / 2;
+    let line = |i| {
+        rect(
+            r.left + pad,
+            top + step * i,
+            r.right - pad,
+            top + step * (i + 1),
+        )
+    };
+    let large = w >= p.px(95) && h >= p.px(70);
+    p.text_in(
+        line(0),
+        &tile.label,
+        if large { 14 } else { 12 },
+        600,
+        ink,
+        DT_CENTER,
+    );
+    if lines > 1 {
+        let mut size = bytes(tile.bytes);
+        let share = percent(tile.bytes as f64, total);
+        let font = if large {
+            12
+        } else if w >= p.px(62) {
+            11
+        } else {
+            10
+        };
+        if wide {
+            size.push_str(&format!("  /  {share}"));
+        }
+        p.text_in(line(1), &size, font, 400, ink, DT_CENTER);
+        if lines == 3 {
+            p.text_in(line(2), &share, font, 400, ink, DT_CENTER);
+        }
+    }
 }
 
 // Split along the long axis at the closest half-weight boundary. Pixel boundaries
 // are shared by the two children, including when a tiny region rounds to zero.
-pub(super) fn divide(items: &[(usize, f64)], bounds: RECT, out: &mut Vec<(usize, RECT)>) {
+fn divide<T: Copy>(items: &[(T, f64)], bounds: RECT, out: &mut Vec<(T, RECT)>) {
     if items.is_empty() || bounds.left >= bounds.right || bounds.top >= bounds.bottom {
         return;
     }
@@ -225,25 +511,48 @@ impl Ui {
         let top = (b.top + b.bottom - p.px(DRIVE_HEIGHT)) / 2;
         let line = rect(left, top + p.px(2), right, top + p.px(26));
         let used = (d.total - d.free) as f64;
-        p.text_in(
-            line,
-            &format!("{} 盘 / {}", d.letter, bytes(d.total)),
-            12,
-            500,
-            TEXT,
-            DT_LEFT,
-        );
+        p.text_in(line, &d.label(), 12, 500, TEXT, DT_LEFT);
         p.text_in(line, &percent(used, d.total), 11, 500, EMPHASIS, DT_RIGHT);
         meter(
             p,
             rect(left, top + p.px(29), right, top + p.px(35)),
-            &[(used, SOFTWARE), (d.free as f64, blend(PANEL, FREE, 0.5))],
+            &[(used, SOFTWARE), (d.free as f64, FREE_TRACK)],
         );
     }
 
     pub(super) fn current_drive(&self) -> Option<Drive> {
         let index = self.combo_index(DRIVE_SELECT)?;
         self.disk.drives.borrow().get(index).copied()
+    }
+
+    pub(super) fn confirm_empty_bin(&self, hwnd: HWND, drive: Drive) {
+        use windows_sys::Win32::UI::Shell::{
+            SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW,
+        };
+        if !drive.confirm_empty(hwnd)
+            || self.work.borrow().is_some()
+            || self.force_job.borrow().is_some()
+            || self
+                .current_drive()
+                .is_none_or(|d| d.letter != drive.letter)
+        {
+            return;
+        }
+        self.removal_status.set(Some("正在清空回收站…"));
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        self.start_work(move || {
+            let result = match system::shell_apartment() {
+                Ok(_com) => drive.empty_bin_with(bin_size, |root| unsafe {
+                    SHEmptyRecycleBinW(
+                        null_mut(),
+                        root.as_ptr(),
+                        SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+                    )
+                }),
+                Err(code) => Err(format!("无法连接 Windows 回收站（0x{code:08X}）")),
+            };
+            Work::EmptiedBin(drives(), result)
+        });
     }
 
     pub(super) fn update_drives(&self, hwnd: HWND, drives: Vec<Drive>) -> bool {
@@ -265,19 +574,16 @@ impl Ui {
             unsafe {
                 SendMessageW(combo, CB_RESETCONTENT, 0, 0);
                 for d in &drives {
-                    SendMessageW(
-                        combo,
-                        CB_ADDSTRING,
-                        0,
-                        wide(&format!("{} 盘   /   {}", d.letter, bytes(d.total))).as_ptr()
-                            as isize,
-                    );
+                    SendMessageW(combo, CB_ADDSTRING, 0, wide(&d.label()).as_ptr() as isize);
                 }
                 SendMessageW(combo, CB_SETCURSEL, index, 0);
             }
         }
         *self.disk.drives.borrow_mut() = drives;
         let current = self.current_drive();
+        if current != previous && !current.is_some_and(|d| self.refresh_bin(hwnd, d)) {
+            self.refresh_capacity(hwnd);
+        }
         if self.disk.active.get() && current != previous {
             unsafe {
                 InvalidateRect(self.control(DISK_MAP), null(), 0);
@@ -288,97 +594,144 @@ impl Ui {
         previous.map(|d| d.letter) != current.map(|d| d.letter)
     }
 
-    pub(super) fn sync_scope(&self, hwnd: HWND) {
-        let index = if self.files.active.get() && !self.files.returning.get() {
-            2
+    pub(super) fn disk_list(&self) -> usize {
+        if self.files.active.get() {
+            FILE_LIST
         } else {
-            usize::from(self.disk.zoom.get())
-        };
-        self.disk.scope.select(hwnd, SCOPE_TIMER, index);
+            PROGRAMS
+        }
+    }
+
+    fn scope_id(&self) -> usize {
+        if !self.disk.active.get() || self.disk.all.get() {
+            ALL_MODE
+        } else if self.files.active.get() {
+            FILES_MODE
+        } else {
+            APPS_MODE
+        }
+    }
+
+    pub(super) fn reset_scope(&self, hwnd: HWND) {
+        let index = SCOPES.iter().position(|&id| id == self.scope_id()).unwrap();
+        self.disk.scope.snap(hwnd, SCOPE_TIMER, index);
+    }
+
+    pub(super) fn cancel_map_motion(&self) {
+        self.disk.origins.borrow_mut().clear();
+        unsafe {
+            KillTimer(self.control(DISK_MAP), MAP_TICK);
+        }
+    }
+
+    fn map_key(&self, row: usize) -> Option<files::ItemKey> {
+        if self.files.active.get() {
+            self.files.tiles.borrow().get(row).map(files::Tile::key)
+        } else {
+            let i = *self.visible_programs.borrow().get(row)?;
+            Some(files::ItemKey::Software(
+                self.programs.borrow().get(i)?.id.clone(),
+            ))
+        }
     }
 
     pub(super) fn change_view(&self, hwnd: HWND, id: usize) {
-        if id == FILES_MODE {
-            if self.files.returning.replace(false) {
-                self.sync_scope(hwnd);
-                self.files
-                    .stretch
-                    .start(self.control(DISK_MAP), FILE_TICK, true);
-            } else if !self.files.active.get() || self.files.folders.get() {
-                self.start_analysis(hwnd);
+        if let Some(index) = SCOPES.iter().position(|&scope| scope == id) {
+            if id == self.scope_id() {
+                return;
             }
-            return;
-        }
-        let scope = matches!(id, ALL_MODE | APPS_MODE);
-        if !scope && self.disk.active.get() == (id == DISK_MODE) {
-            return;
-        }
-        let app = self.selected_program();
-        if scope {
-            let apps = id == APPS_MODE;
+            let map = self.control(DISK_MAP);
+            // Capture the actual intermediate rectangles, including rapid reversals.
+            let origins = self
+                .disk
+                .areas
+                .borrow()
+                .iter()
+                .filter_map(|&(row, r)| Some((self.map_key(row)?, r)))
+                .collect::<HashMap<_, _>>();
             unsafe {
-                popup_motion::cancel_page(hwnd);
+                popup_motion::fade_page(hwnd, self.bounds.get(), UNINSTALL_TABLE_Y + LIST_PAD);
             }
-            if self.files.active.get() {
-                if self.files.returning.get() && !apps {
-                    return;
-                }
-                self.disk.reset_zoom();
-                if !apps && self.return_to_overview(hwnd) {
-                    return;
-                }
-                // Software and files are peers. Only the overview has a group to zoom from.
-                self.disk.zoom.set(apps);
-                self.disk.stretch.value.set(if apps { 1. } else { 0. });
+            motion::reset_colors(map);
+            self.disk.all.set(id == ALL_MODE);
+            if id == APPS_MODE {
                 self.close_analysis(hwnd);
             } else {
-                if self.disk.zoom.replace(apps) == apps {
-                    return;
-                }
-                self.disk
-                    .stretch
-                    .start(self.control(DISK_MAP), ZOOM_TICK, apps);
+                self.start_analysis(hwnd);
             }
-        } else {
+            self.disk.scope.select(hwnd, SCOPE_TIMER, index);
+            self.show_page_controls(hwnd);
+            self.sync_program_buttons();
+            self.disk.transition.value.set(0.);
+            self.disk.transition.start(map, MAP_TICK, true);
+            if self.disk.transition.value.get() < 1. {
+                self.disk.origins.replace(origins);
+            } else {
+                self.disk.origins.borrow_mut().clear();
+            }
             unsafe {
-                popup_motion::fade_page(hwnd, self.bounds.get(), TABLE_TOP - 8);
+                InvalidateRect(map, null(), 0);
             }
-            if self.files.active.get() {
-                self.close_analysis(hwnd);
-            }
-            self.disk.active.set(id == DISK_MODE);
-            self.disk
-                .pill
-                .select(hwnd, MODE_TIMER, usize::from(self.disk.active.get()));
-            self.disk.reset_zoom();
-            if id == DISK_MODE
-                && let Some(letter) = app.as_ref().and_then(|a| a.install_drive)
-                && let Some(i) = self
-                    .disk
-                    .drives
-                    .borrow()
-                    .iter()
-                    .position(|d| d.letter == letter)
-            {
-                unsafe {
-                    SendMessageW(self.control(DRIVE_SELECT), CB_SETCURSEL, i, 0);
-                }
+            return;
+        }
+        if self.disk.active.get() == (id == DISK_MODE) {
+            return;
+        }
+        if id == DISK_MODE {
+            self.collect_icons();
+        }
+        let app = self.selected_program();
+        unsafe {
+            popup_motion::fade_page(hwnd, self.bounds.get(), TABLE_TOP - 8);
+        }
+        if self.files.active.get() {
+            self.close_analysis(hwnd);
+        }
+        self.cancel_map_motion();
+        motion::reset_colors(self.control(DISK_MAP));
+        self.disk.active.set(id == DISK_MODE);
+        self.disk.all.set(id == DISK_MODE);
+        // The hidden scope control always starts at All, even mid-slide.
+        self.reset_scope(hwnd);
+        self.disk
+            .pill
+            .select(hwnd, MODE_TIMER, usize::from(self.disk.active.get()));
+        if id == DISK_MODE
+            && let Some(letter) = app.as_ref().and_then(|a| a.install_drive)
+            && let Some(i) = self
+                .disk
+                .drives
+                .borrow()
+                .iter()
+                .position(|d| d.letter == letter)
+        {
+            unsafe {
+                SendMessageW(self.control(DRIVE_SELECT), CB_SETCURSEL, i, 0);
             }
         }
         self.arrange_controls(hwnd);
         self.filter_programs(hwnd, app.map(|a| a.id));
-        self.show_page_controls(hwnd);
+        // In Details filter_programs already syncs visibility after binding the drive.
+        if id == LIST_MODE {
+            self.show_page_controls(hwnd);
+        }
     }
 
     fn usage(&self, d: Drive) -> Usage {
-        Usage::new(d, self.disk.estimate.get() as f64)
+        Usage::new(d, self.disk.drive_estimate.get() as f64)
+    }
+
+    pub(super) fn capacity_rows(&self, d: Drive) -> [(Capacity, u64); 3] {
+        let parts = self.usage(d).parts(d, self.files.all_bytes());
+        [Capacity::Reserved, Capacity::Unaccounted, Capacity::Free]
+            .map(|kind| (kind, parts[kind as usize].0 as u64))
     }
 
     pub(super) fn paint_disk_info(&self, paint: &Paint) {
         let l = self.bounds.get();
         let x = l.left();
         let start_x = l.map_left() + TILE_INSET;
-        let width = l.map_right(false) - TILE_INSET - start_x;
+        let width = l.map_right() - TILE_INSET - start_x;
         let Some(d) = self.current_drive() else {
             let status = if self.refresh.borrow().is_some() {
                 "正在读取磁盘…"
@@ -393,53 +746,58 @@ impl Ui {
         let u = self.usage(d);
         let total = d.total;
         {
-            let large = self.files.all_bytes().min(u.other);
-            let amounts = [u.apps, large, u.other - large, d.free as f64];
-            let compact = width < 425;
-            let font_size = if width < 292 {
+            let reserved = d.reserved > 0;
+            let parts = u.parts(d, self.files.all_bytes());
+            let count = if reserved { 5 } else { 4 };
+            let total_width = if width >= count * 86 + 76 { 76 } else { 0 };
+            let available = width - total_width;
+            let compact = available < count * 80;
+            let font_size = if available < count * 65 {
                 10
             } else if compact {
                 11
             } else {
                 12
             };
-            let labels = if compact {
-                ["软件", "文件", "其余", "可用"]
-            } else {
-                ["软件", "大文件", "其余", "可用"]
-            };
-            let total_width = if compact { 60 } else { 76 };
-            let legend_width = width - total_width;
-            paint.text(
-                start_x + legend_width,
-                TABLE_TOP + 3,
-                total_width,
-                22,
-                &bytes(total),
-                font_size,
-                500,
-                TEXT,
-                DT_RIGHT,
-            );
-            let mut parts = [(0., 0); 4];
-            for i in 0..4 {
-                parts[i] = (amounts[i], COLORS[i]);
-                let start = legend_width * i as i32 / 4;
-                let end = legend_width * (i as i32 + 1) / 4;
-                let percent = if compact {
-                    format!("{:.0}%", amounts[i] * 100. / total as f64)
+            if total_width > 0 {
+                paint.text(
+                    start_x + available,
+                    TABLE_TOP + 3,
+                    total_width,
+                    22,
+                    &bytes(total),
+                    font_size,
+                    500,
+                    TEXT,
+                    DT_RIGHT,
+                );
+            }
+            let mut col = 0;
+            for (i, &(amount, color)) in parts.iter().enumerate() {
+                if i == 2 && !reserved {
+                    continue;
+                }
+                let start = available * col / count;
+                col += 1;
+                let end = available * col / count;
+                let share = if compact {
+                    format!("{:.0}%", amount * 100. / total as f64)
                 } else {
-                    percent(amounts[i], total)
+                    percent(amount, total)
                 };
                 paint.text(
                     start_x + start,
                     TABLE_TOP + 3,
                     end - start,
                     22,
-                    &format!("{} {}", labels[i], percent),
+                    &format!("{} {}", CAPACITY_LABELS[i], share),
                     font_size,
                     500,
-                    COLORS[i],
+                    if i == parts.len() - 1 {
+                        FREE_LABEL
+                    } else {
+                        color
+                    },
                     DT_LEFT,
                 );
             }
@@ -449,70 +807,38 @@ impl Ui {
             self.paint_files(paint);
             return;
         }
-        if self.selected(PROGRAMS).is_none() {
+        let Some(app) = self.selected_program() else {
             return;
-        }
-        let filtered = !window_text(self.control(QUERY)).trim().is_empty();
-        let note = if u.factor < 1. {
+        };
+        let n = app.bytes_on(Some(d.letter)).unwrap_or(0);
+        let portable_note;
+        let suffix = if app.portable() {
+            portable_note = format!("便携版   /   {}", app.location.display());
+            portable_note.as_str()
+        } else if !app.data_dirs.is_empty() {
+            portable_note = format!(
+                "全部磁盘 {}   /   右键查看目录大小",
+                bytes(app.bytes_on(None).unwrap_or(0))
+            );
+            portable_note.as_str()
+        } else if u.factor < 1. {
             "估算合计超过已用空间，已按比例折算"
-        } else if filtered {
-            "其他含未匹配的软件及其余已用空间"
         } else {
-            "其他含系统、个人文件和未识别的软件"
+            "图中仅显示软件"
         };
-        let (title, details) = if let Some(app) = self.selected_program() {
-            let n = app.bytes_on(Some(d.letter)).unwrap_or(0);
-            let portable_note;
-            let suffix = if app.portable() {
-                portable_note = format!("便携版   /   {}", app.location.display());
-                portable_note.as_str()
-            } else if !app.data_dirs.is_empty() {
-                portable_note = format!(
-                    "全部磁盘 {}   /   右键查看目录大小",
-                    bytes(app.bytes_on(None).unwrap_or(0))
-                );
-                portable_note.as_str()
-            } else if self.disk.zoom.get() {
-                "图中仅显示软件"
-            } else {
-                note
-            };
-            (
-                app.name,
-                format!(
-                    "估算 {}   /   占 {} 盘 {}   /   {}",
-                    bytes(n),
-                    d.letter,
-                    percent(n as f64 * u.factor, total),
-                    suffix
-                ),
-            )
-        } else {
-            let free = self.selected(PROGRAMS) == Some(self.visible_programs.borrow().len() + 1);
-            let (name, n) = if free {
-                ("可用", d.free as f64)
-            } else {
-                ("其他", u.other)
-            };
-            let detail = if self.visible_programs.borrow().is_empty() {
-                if filtered {
-                    "当前磁盘没有匹配的软件"
-                } else {
-                    "当前磁盘没有可统计的软件"
-                }
-            } else {
-                note
-            };
-            (
-                format!("{name}   {}   /   {}", bytes(n as u64), percent(n, total)),
-                detail.to_owned(),
-            )
-        };
+        let title = app.name;
+        let details = format!(
+            "估算 {}   /   占 {} 盘 {}   /   {}",
+            bytes(n),
+            d.letter,
+            percent(n as f64 * u.factor, total),
+            suffix
+        );
         paint.text(
             x,
-            l.footer() - 68,
+            l.detail_top(),
             l.width,
-            26,
+            DETAIL_LINE,
             &title,
             15,
             600,
@@ -521,9 +847,9 @@ impl Ui {
         );
         paint.text(
             x,
-            l.footer() - 42,
+            l.detail_top() + DETAIL_LINE,
             l.width,
-            22,
+            DETAIL_LINE,
             &details,
             12,
             400,
@@ -532,29 +858,36 @@ impl Ui {
         );
     }
 
-    pub(super) unsafe fn draw_disk_row(&self, p: &Paint, row: usize, b: RECT) {
+    pub(super) unsafe fn draw_disk_row(&self, p: &Paint, id: usize, row: usize, b: RECT) {
         let Some(d) = self.current_drive() else {
             return;
         };
         let visible = self.visible_programs.borrow();
         let programs = self.programs.borrow();
         let y = (b.top + b.bottom - p.px(19)) / 2;
-        let (name, n) = if let Some(&i) = visible.get(row) {
+        let files = self.files.tiles.borrow();
+        let (name, n, factor) = if id == FILE_LIST {
+            let Some(file) = files.get(row) else {
+                return;
+            };
+            if let Some(app) = file.program(&programs) {
+                self.draw_program_icon(p, app, p.px(8), y);
+                (file.label.as_str(), file.bytes, self.usage(d).factor)
+            } else {
+                file.draw_icon(p.dc, p.px(8), y, p.px(19), TEXT);
+                (file.label.as_str(), file.logical, 1.)
+            }
+        } else {
+            let Some(&i) = visible.get(row) else {
+                return;
+            };
             let app = &programs[i];
             self.draw_program_icon(p, app, p.px(8), y);
-            (app.name.as_str(), app.bytes_on(Some(d.letter)).unwrap_or(0))
-        } else {
-            let free = row > visible.len();
-            p.solid(
-                rect(p.px(11), y + p.px(3), p.px(24), y + p.px(16)),
-                7,
-                if free { FREE } else { OTHER },
-            );
-            if free {
-                ("可用", d.free)
-            } else {
-                ("其他", self.usage(d).other as u64)
-            }
+            (
+                app.name.as_str(),
+                app.bytes_on(Some(d.letter)).unwrap_or(0),
+                self.usage(d).factor,
+            )
         };
         let end = b.right - p.px(8);
         p.text_in(
@@ -567,17 +900,17 @@ impl Ui {
         );
         p.text_in(
             rect(end - p.px(76), b.top, end, (b.top + b.bottom) / 2 + p.px(2)),
-            &bytes(n),
+            &if id == FILE_LIST {
+                files[row].size_label()
+            } else {
+                bytes(n)
+            },
             12,
             400,
             EMPHASIS,
             DT_RIGHT,
         );
-        let adjusted = if row < visible.len() {
-            n as f64 * self.usage(d).factor
-        } else {
-            n as f64
-        };
+        let adjusted = n as f64 * factor;
         p.text_in(
             rect(
                 end - p.px(76),
@@ -593,6 +926,69 @@ impl Ui {
         );
     }
 
+    unsafe fn draw_map(&self, hwnd: HWND, dc: HDC) {
+        let dpi = self.dpi.get();
+        let files = self.files.active.get();
+        let draw = |dc, bounds| self.paint_map(hwnd, &Paint { dc, dpi }, bounds, files);
+        let mut b = RECT::default();
+        let cacheable = files
+            && !self.files.tiles.borrow().is_empty()
+            && self.disk.origins.borrow().is_empty()
+            && self.disk.hot.get().is_none()
+            && self.disk.pressed.get().is_none()
+            && self.selected(FILE_LIST).is_none()
+            && GetPropW(self.control(FILE_LIST), HOT_ROW).is_null()
+            && !motion::running(hwnd);
+        if !cacheable || GetClientRect(hwnd, &mut b) == 0 || b.right <= 0 || b.bottom <= 0 {
+            paint_buffered(hwnd, dc, draw);
+            return;
+        }
+        let Some(drive) = self.current_drive() else {
+            paint_buffered(hwnd, dc, draw);
+            return;
+        };
+        let key = (
+            b.right,
+            b.bottom,
+            dpi,
+            drive,
+            self.disk.drive_estimate.get(),
+        );
+        let memory = CreateCompatibleDC(dc);
+        if memory.is_null() {
+            paint_buffered(hwnd, dc, draw);
+            return;
+        }
+        let cached = self.disk.frame.take().filter(|frame| frame.key == key);
+        let bitmap = cached.as_ref().map_or_else(
+            || CreateCompatibleBitmap(dc, b.right, b.bottom),
+            |f| f.bitmap,
+        );
+        if bitmap.is_null() {
+            DeleteDC(memory);
+            paint_buffered(hwnd, dc, draw);
+            return;
+        }
+        let previous = SelectObject(memory, bitmap);
+        let frame = if let Some(frame) = cached {
+            self.disk.areas.borrow_mut().clone_from(&frame.areas);
+            frame
+        } else {
+            draw(memory, b);
+            MapFrame {
+                bitmap,
+                key,
+                areas: self.disk.areas.borrow().clone(),
+            }
+        };
+        BitBlt(dc, 0, 0, b.right, b.bottom, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, previous);
+        DeleteDC(memory);
+        if !motion::running(hwnd) {
+            self.disk.frame.replace(Some(frame));
+        }
+    }
+
     pub(super) unsafe fn paint_map(&self, hwnd: HWND, p: &Paint, b: RECT, files: bool) {
         fill(p.dc, b, PANEL);
         let mut areas = self.disk.areas.borrow_mut();
@@ -602,60 +998,50 @@ impl Ui {
         };
         let u = self.usage(d);
         let tiles = self.files.tiles.borrow();
-        let large_bytes = if self.files.returning.get() && !files {
-            self.files.all_bytes()
-        } else {
-            self.files.total.get() as f64
-        }
-        .min(u.other);
-        let residual = (u.other - large_bytes).max(0.);
         let visible = self.visible_programs.borrow();
         let programs = self.programs.borrow();
-        if files {
-            let weights = tiles
+        let origins = self.disk.origins.borrow();
+        let animate = |target: RECT, from: Option<RECT>| {
+            if origins.is_empty() {
+                return target;
+            }
+            let t = self.disk.transition.value.get();
+            let mix = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+            let cx = (target.left + target.right) / 2;
+            let cy = (target.top + target.bottom) / 2;
+            let from = from.unwrap_or(rect(cx, cy, cx, cy));
+            rect(
+                mix(from.left, target.left),
+                mix(from.top, target.top),
+                mix(from.right, target.right),
+                mix(from.bottom, target.bottom),
+            )
+        };
+        if files && self.files.whole_drive() {
+            let parts = u.parts(d, self.files.all_bytes());
+            overview_layout(&tiles, &parts, b, &mut areas);
+        } else if files {
+            let mut weights = tiles
                 .iter()
                 .enumerate()
                 .map(|(i, f)| (i, f.bytes as f64))
                 .collect::<Vec<_>>();
+            weights.sort_by(|a, b| b.1.total_cmp(&a.1));
             divide(&weights, b, &mut areas);
-            let t = self.files.stretch.value.get();
-            if t < 1.
-                && let Some(zoom) = self.files.zoom.borrow().as_ref()
-            {
-                let region = zoom.viewport(b, t);
-                zoom.draw_surroundings(p.dc, b, region);
-                project(&mut areas, b, region);
-            } else if t < 1. {
-                let origins = self.files.origins.borrow();
-                for (i, r) in areas.iter_mut() {
-                    if let Some(from) = origins.get(*i) {
-                        let mix = |x: i32, y: i32| x + ((y - x) as f32 * t).round() as i32;
-                        *r = rect(
-                            mix(from.left, r.left),
-                            mix(from.top, r.top),
-                            mix(from.right, r.right),
-                            mix(from.bottom, r.bottom),
-                        );
-                    }
-                }
-            }
             if areas.is_empty() {
-                let message = if self.files.folders.get() {
-                    if self.files.running() {
-                        "正在汇总文件夹…"
-                    } else {
-                        "未找到匹配的文件夹"
-                    }
-                } else if self.files.running() {
-                    "正在查找大文件…"
+                let message = if self.files.running() {
+                    "正在分析文件和文件夹…"
                 } else {
-                    "未找到匹配的大文件"
+                    if self.disk.all.get() {
+                        "未找到匹配的项目"
+                    } else {
+                        "未找到匹配的文件或文件夹"
+                    }
                 };
                 p.text_in(b, message, 14, 400, MUTED, DT_CENTER);
                 return;
             }
         } else {
-            self.disk.file_region.set(None);
             let weights: Vec<_> = visible
                 .iter()
                 .enumerate()
@@ -667,96 +1053,45 @@ impl Ui {
                 })
                 .filter(|p| p.1 > 0.)
                 .collect();
-            // Keep the app layout stable. The same shared boundaries expand to
-            // fill the canvas while the two non-app regions retreat to the edges.
-            let remaining = 1. - self.disk.stretch.value.get() as f64;
-            let free = d.free as f64;
-            let other = u.other;
-            let (side, side_size, top, top_size) = if free > other {
-                (visible.len() + 1, free, visible.len(), other)
-            } else {
-                (visible.len(), other, visible.len() + 1, free)
-            };
-            let x = (b.right as f64 * side_size / d.total as f64 * remaining).round() as i32;
-            let y = (b.bottom as f64 * top_size / (top_size + u.apps).max(1.) * remaining).round()
-                as i32;
             divide(&weights, b, &mut areas);
-            project(&mut areas, b, rect(x, y, b.right, b.bottom));
-            areas.retain(|(_, r)| r.left < r.right && r.top < r.bottom);
-            if x > 0 {
-                areas.push((side, rect(0, 0, x, b.bottom)));
-            }
-            if y > 0 && x < b.right {
-                areas.push((top, rect(x, 0, b.right, y)));
-            }
-            if large_bytes > 0.
-                && let Some(pos) = areas.iter().position(|(row, _)| *row == visible.len())
-            {
-                let mut region = areas.swap_remove(pos).1;
-                let mut rest = region;
-                let fraction = large_bytes / u.other;
-                let h = region.bottom - region.top;
-                region.top = region.bottom - ((h as f64 * fraction).round() as i32).clamp(1, h);
-                rest.bottom = region.top;
-                self.disk.file_region.set(Some(region));
-                if rest.left < rest.right && rest.top < rest.bottom {
-                    areas.push((visible.len(), rest));
-                }
-                // Project the full file layout into its share of the overview. Keeping
-                // the split axes identical prevents tiles from crossing as they expand.
-                let layout = self.bounds.get();
-                let canvas = rect(
-                    0,
-                    0,
-                    p.px(layout.map_right(true)) - p.px(layout.map_left()),
-                    b.bottom,
-                );
-                let weights: Vec<_> = tiles
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| (FILE_ROW + i, t.bytes as f64))
-                    .collect();
-                let first = areas.len();
-                divide(&weights, canvas, &mut areas);
-                project(&mut areas[first..], canvas, region);
+            if areas.is_empty() {
+                p.text_in(b, "当前磁盘没有匹配的软件", 14, 400, MUTED, DT_CENTER);
             }
         }
-        let selected = if files {
-            self.files.selected.get()
-        } else {
-            self.selected(PROGRAMS)
-        };
-        let total = if files {
-            self.files.total.get()
-        } else {
-            d.total
-        };
-        let legend = if files {
-            None
-        } else {
-            (GetPropW(self.control(PROGRAMS), HOT_ROW) as usize).checked_sub(1)
-        };
+        if !origins.is_empty() {
+            for (row, target) in areas.iter_mut() {
+                let Some(key) = self.map_key(*row) else {
+                    continue;
+                };
+                *target = animate(*target, origins.get(&key).copied());
+            }
+        }
+        let list = self.disk_list();
+        let selected = self.selected(list);
+        let total = d.total;
+        let legend = (GetPropW(self.control(list), HOT_ROW) as usize).checked_sub(1);
         let pressed = self.disk.pressed.get();
         for &(row, mut r) in areas.iter() {
             if r.left >= r.right || r.top >= r.bottom {
                 continue;
             }
-            let file = if files {
-                tiles.get(row)
-            } else {
-                row.checked_sub(FILE_ROW).and_then(|i| tiles.get(i))
-            };
+            let tile = if files { tiles.get(row) } else { None };
+            let file = tile.filter(|t| t.app.is_none());
             let app = if files {
-                None
+                tile.and_then(|t| t.program(&programs))
             } else {
                 visible.get(row).map(|&i| &programs[i])
             };
-            let other = !files && row == visible.len();
+            let bin = file.and_then(|tile| self.disk.recycle_background(tile));
             let (label, n, bg) = if let Some(f) = file {
                 (
                     f.label.as_str(),
-                    f.bytes,
-                    if self.files.folders.get() {
+                    f.logical,
+                    if let Some(kind) = f.capacity {
+                        kind.color()
+                    } else if let Some(blur) = &bin {
+                        blur.center_color()
+                    } else if f.folder {
                         if f.system {
                             blend(PANEL, AMBER, 0.25)
                         } else {
@@ -772,34 +1107,20 @@ impl Ui {
                     app.bytes_on(Some(d.letter)).unwrap_or(0),
                     blend(PANEL, SOFTWARE, 0.34),
                 )
-            } else if other {
-                (
-                    if self.files.running() {
-                        "扫描中…"
-                    } else {
-                        "其余文件"
-                    },
-                    residual as u64,
-                    OTHER,
-                )
             } else {
-                ("可用", d.free, FREE)
+                continue;
             };
             let hot = self.disk.hot.get() == Some(row) || legend == Some(row);
             let down = hot && pressed == Some(row);
-            let slot = row as u64 | if files { 1 << 32 } else { 0 };
-            let space = other || (!files && row == visible.len() + 1);
-            let target = if space {
-                if down {
-                    blend(bg, BG, 0.12)
-                } else if hot {
-                    blend(bg, TEXT, 0.22)
-                } else if selected == Some(row) {
-                    blend(bg, TEXT, 0.12)
+            let slot = row as u64
+                | if self.disk.all.get() {
+                    1 << 34
+                } else if files {
+                    1 << 32
                 } else {
-                    bg
-                }
-            } else if down {
+                    0
+                };
+            let target = if down {
                 gray(155)
             } else if selected == Some(row) {
                 if hot { TEXT } else { PRIMARY }
@@ -809,11 +1130,7 @@ impl Ui {
                 bg
             };
             let color = motion::color(hwnd, slot, target, down);
-            let mut text = if space || (color & 255) >= 144 {
-                BG
-            } else {
-                TEXT
-            };
+            let mut text = if (color & 255) >= 144 { BG } else { TEXT };
             let shortest = (r.right - r.left).min(r.bottom - r.top);
             if shortest < p.px(8) {
                 fill(p.dc, r, color);
@@ -822,9 +1139,16 @@ impl Ui {
             let pad = p.px(TILE_INSET);
             InflateRect(&mut r, -pad, -pad);
             let diameter = if shortest < p.px(25) { 5 } else { CORNER };
+            if let Some(tile) = file.filter(|f| f.capacity.is_some()) {
+                p.solid(r, diameter, color);
+                capacity_label(p, r, tile, text, total);
+                continue;
+            }
             let mut backgrounds = self.disk.backgrounds.borrow_mut();
-            let blur = if let Some(file) = file {
-                file.art.as_ref().and_then(|a| a.blur.as_ref())
+            let blur = if let Some(blur) = bin.as_deref() {
+                Some(blur)
+            } else if let Some(file) = file {
+                file.art.as_ref().and_then(|a| a.get()?.blur.as_ref())
             } else if let Some(app) = app {
                 backgrounds
                     .entry(app.id.clone())
@@ -857,34 +1181,19 @@ impl Ui {
             }
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            // Keep the filename readable when the prefix would consume the tile.
+            let label = if w < p.px(128) && file.is_some_and(|f| f.system) {
+                label.strip_prefix("系统 / ").unwrap_or(label)
+            } else {
+                label
+            };
             let large = h >= p.px(78) && w >= p.px(100);
             let mut second = h >= p.px(46) && w >= p.px(67);
             let mut baseline = cy - if second { p.px(11) } else { 0 };
             if file.is_some() || app.is_some() {
                 let draw_icon = |x, y, size| {
                     if let Some(file) = file {
-                        if let Some(art) = file.art.as_ref() {
-                            art.draw(p.dc, x, y, size, file.system);
-                        } else {
-                            visuals::glyph(
-                                p.dc,
-                                x,
-                                y,
-                                size,
-                                if text == BG {
-                                    BG
-                                } else if file.system {
-                                    AMBER
-                                } else {
-                                    OTHER
-                                },
-                                if file.system {
-                                    Glyph::Privacy
-                                } else {
-                                    Glyph::Folder
-                                },
-                            );
-                        }
+                        file.draw_icon(p.dc, x, y, size, text);
                     } else if let Some(app) = app {
                         self.draw_sized_icon(p, app, x, y, size);
                     }
@@ -911,22 +1220,10 @@ impl Ui {
                     }
                     continue;
                 }
-                second = w >= p.px(66) && h >= p.px(67);
+                second = w >= p.px(56) && h >= p.px(67);
                 let icon_y = cy - if second { p.px(31) } else { p.px(20) };
                 draw_icon(cx - icon / 2, icon_y, icon);
                 baseline = icon_y + p.px(31);
-            } else if other && large && !self.files.running() {
-                baseline -= p.px(11);
-                p.text_in(
-                    rect(r.left, cy + p.px(12), r.right, cy + p.px(34)),
-                    "查看大文件夹",
-                    12,
-                    400,
-                    text,
-                    DT_CENTER,
-                );
-            } else if w < p.px(39) || h < p.px(22) {
-                continue;
             }
             let line = |y| {
                 rect(
@@ -945,28 +1242,23 @@ impl Ui {
                 DT_CENTER,
             );
             if second {
-                let mut detail = bytes(n);
+                let mut detail = file.map_or_else(|| bytes(n), files::Tile::size_label);
                 if w >= p.px(154) {
                     detail.push_str(&format!(
                         "  /  {}",
                         percent(n as f64 * if app.is_some() { u.factor } else { 1. }, total)
                     ));
                 }
-                p.text_in(line(baseline + p.px(22)), &detail, 12, 400, text, DT_CENTER);
+                p.text_in(
+                    line(baseline + p.px(22)),
+                    &detail,
+                    if w < p.px(66) { 11 } else { 12 },
+                    400,
+                    text,
+                    DT_CENTER,
+                );
             }
         }
-    }
-}
-
-// Use one projection for the entire treemap, including shared tile boundaries.
-fn project(areas: &mut [(usize, RECT)], canvas: RECT, region: RECT) {
-    let scale = |v: i32, start: i32, end: i32, len: i32| {
-        start + (v as f64 * (end - start) as f64 / len.max(1) as f64).round() as i32
-    };
-    for (_, r) in areas {
-        let x = |v| scale(v, region.left, region.right, canvas.right);
-        let y = |v| scale(v, region.top, region.bottom, canvas.bottom);
-        *r = rect(x(r.left), y(r.top), x(r.right), y(r.bottom));
     }
 }
 
@@ -984,6 +1276,7 @@ pub(super) unsafe extern "system" fn map_proc(
             .areas
             .borrow()
             .iter()
+            .rev()
             .find(|(_, r)| PtInRect(r, message_point(l)) != 0)
             .map(|a| a.0)
     };
@@ -996,20 +1289,11 @@ pub(super) unsafe extern "system" fn map_proc(
         _ => {}
     }
     match message {
-        WM_TIMER if w == FILE_TICK => {
-            ui.files.stretch.advance(hwnd, FILE_TICK, ZOOM_MS);
-            if ui.files.returning.get() && ui.files.stretch.value.get() <= 0. {
-                let parent = GetParent(hwnd);
-                ui.close_analysis(parent);
-                ui.show_page_controls(parent);
-            } else if ui.files.stretch.value.get() >= 1. {
-                ui.files.zoom.take();
+        WM_TIMER if w == MAP_TICK => {
+            ui.disk.transition.advance(hwnd, MAP_TICK, MAP_DURATION);
+            if ui.disk.transition.value.get() >= 1. {
+                ui.disk.origins.borrow_mut().clear();
             }
-            InvalidateRect(hwnd, null(), 0);
-            0
-        }
-        WM_TIMER if w == ZOOM_TICK => {
-            ui.disk.stretch.advance(hwnd, ZOOM_TICK, ZOOM_MS);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1021,17 +1305,7 @@ pub(super) unsafe extern "system" fn map_proc(
             } else {
                 w as HDC
             };
-            paint_buffered(hwnd, dc, |dc, b| {
-                ui.paint_map(
-                    hwnd,
-                    &Paint {
-                        dc,
-                        dpi: ui.dpi.get(),
-                    },
-                    b,
-                    ui.files.active.get(),
-                )
-            });
+            ui.draw_map(hwnd, dc);
             if message == WM_PAINT {
                 EndPaint(hwnd, &ps);
             }
@@ -1053,10 +1327,22 @@ pub(super) unsafe extern "system" fn map_proc(
                     });
                 }
                 InvalidateRect(hwnd, null(), 0);
-                if !ui.files.active.get() {
-                    InvalidateRect(ui.control(PROGRAMS), null(), 0);
-                }
+                InvalidateRect(ui.control(ui.disk_list()), null(), 0);
                 InvalidateRect(GetParent(hwnd), null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK if ui.files.active.get() => {
+            let bin = hit().filter(|&row| {
+                ui.files
+                    .tiles
+                    .borrow()
+                    .get(row)
+                    .is_some_and(files::Tile::is_recycle_bin)
+            });
+            if let Some(row) = bin {
+                SendMessageW(ui.control(FILE_LIST), LB_SETCURSEL, row, 0);
+                ui.file_command(GetParent(hwnd), FILE_LIST, LBN_DBLCLK);
             }
             0
         }
@@ -1071,49 +1357,27 @@ pub(super) unsafe extern "system" fn map_proc(
             ui.drive_menu(GetParent(hwnd), point);
             0
         }
-        WM_LBUTTONDOWN | WM_RBUTTONUP
-            if ui.files.active.get() || hit().is_some_and(|row| row >= FILE_ROW) =>
-        {
-            if let Some(row) = hit() {
-                SetFocus(hwnd);
-                ui.cleared.set(false);
-                let index = row % FILE_ROW;
-                ui.files.selected.set(Some(index));
-                let parent = GetParent(hwnd);
-                if message == WM_RBUTTONUP {
-                    let mut point = message_point(l);
-                    ClientToScreen(hwnd, &mut point);
-                    ui.file_menu(parent, point, index);
-                } else if !ui.files.active.get() {
-                    ui.start_analysis(parent);
-                }
-                InvalidateRect(hwnd, null(), 0);
-                InvalidateRect(parent, null(), 0);
-            }
-            0
-        }
         WM_LBUTTONDOWN | WM_RBUTTONUP => {
-            if let Some(row) = hit()
-                && (!ui.disk.zoom.get() || row < ui.visible_programs.borrow().len())
-            {
-                let list = ui.control(PROGRAMS);
+            if let Some(row) = hit() {
+                let id = ui.disk_list();
+                let list = ui.control(id);
                 SetFocus(list);
                 SendMessageW(list, LB_SETCURSEL, row, 0);
                 let parent = GetParent(hwnd);
-                ui.command(parent, PROGRAMS, LBN_SELCHANGE);
-                if message == WM_LBUTTONDOWN && ui.other_selected() {
-                    ui.open_breakdown(parent, true);
-                } else if message == WM_RBUTTONUP {
+                ui.command(parent, id, LBN_SELCHANGE);
+                if message == WM_RBUTTONUP {
                     let mut point = message_point(l);
                     ClientToScreen(hwnd, &mut point);
-                    ui.program_menu(parent, point);
+                    if id == FILE_LIST {
+                        ui.file_menu(parent, point, row);
+                    } else {
+                        ui.program_menu(parent, point);
+                    }
                 }
             }
             0
         }
-        WM_MOUSEWHEEL if !ui.files.active.get() => {
-            SendMessageW(ui.control(PROGRAMS), message, w, l)
-        }
+        WM_MOUSEWHEEL => SendMessageW(ui.control(ui.disk_list()), message, w, l),
         _ => DefSubclassProc(hwnd, message, w, l),
     }
 }
@@ -1121,7 +1385,117 @@ pub(super) unsafe extern "system" fn map_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_bin_only_targets_the_reviewed_drive() {
+        let drive = Drive {
+            letter: 'D',
+            total: 100,
+            free: 55,
+            reserved: 0,
+            recycled: Some(12),
+        };
+        let size = Cell::new(12);
+        let query = |root: &[u16]| {
+            assert_eq!(root, wide(r"D:\"));
+            Some(size.get())
+        };
+        let refuse = |_: &[u16]| -> i32 { panic!("unexpected empty operation") };
+        assert!(
+            Drive {
+                letter: '\0',
+                ..drive
+            }
+            .empty_bin_with(query, refuse)
+            .is_err()
+        );
+        assert!(drive.empty_bin_with(|_| None, refuse).is_err());
+        assert!(drive.empty_bin_with(|_| Some(13), refuse).is_err());
+        assert!(drive.empty_bin_with(query, |_| -1).is_err());
+        assert!(drive.empty_bin_with(query, |_| 0).is_err());
+        drive
+            .empty_bin_with(query, |root| {
+                assert_eq!(root, wide(r"D:\"));
+                size.set(0);
+                0
+            })
+            .unwrap();
+        assert_eq!(size.get(), 0);
+        drive.empty_bin_with(query, refuse).unwrap();
+    }
+
     impl Ui {
+        pub(in crate::ui) unsafe fn check_capacity_refresh(&self, hwnd: HWND) {
+            let list = self.control(FILE_LIST);
+            let mut drives = self.disk.drives.borrow().clone();
+            SendMessageW(list, LB_SETCURSEL, 0, 0);
+            self.command(hwnd, FILE_LIST, LBN_SELCHANGE);
+            assert_eq!(self.files.tiles.borrow()[0].capacity, Some(Capacity::Free));
+            for free in [34, 12, 35] {
+                drives[0].free = free;
+                self.update_drives(hwnd, drives.clone());
+                let tiles = self.files.tiles.borrow();
+                let selected = &tiles[self.selected(FILE_LIST).unwrap()];
+                assert_eq!(selected.capacity, Some(Capacity::Free));
+                assert_eq!(selected.bytes, free);
+                assert_eq!(tiles.iter().map(|t| t.bytes).sum::<u64>(), 100);
+                assert!(tiles.windows(2).all(|p| p[0].logical >= p[1].logical));
+            }
+        }
+
+        pub(in crate::ui) unsafe fn check_free_tracks(&self) {
+            let dc = CreateCompatibleDC(null_mut());
+            let paint = Paint {
+                dc,
+                dpi: self.dpi.get(),
+            };
+            let bar = self.bounds.get().meter_bounds(&paint);
+            let bitmap = CreateBitmap(
+                bar.right,
+                bar.bottom + paint.px(DRIVE_HEIGHT),
+                1,
+                32,
+                null(),
+            );
+            let old = SelectObject(dc, bitmap);
+            self.paint_disk_info(&paint);
+            let option = rect(
+                0,
+                bar.bottom,
+                paint.px(DRIVE_WIDTH),
+                bar.bottom + paint.px(DRIVE_HEIGHT),
+            );
+            self.drive_option(&paint, option, self.combo_index(DRIVE_SELECT).unwrap());
+            let overview = GetPixel(dc, bar.right - paint.px(10), bar.top + paint.px(3));
+            let dropdown = GetPixel(dc, option.right - paint.px(42), option.top + paint.px(32));
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            assert_eq!(overview, dropdown);
+            assert_eq!(dropdown, FREE_TRACK);
+        }
+
+        pub(in crate::ui) unsafe fn check_map_motion(&self) {
+            if motion::enabled() {
+                let map = self.control(DISK_MAP);
+                assert!(!self.disk.origins.borrow().is_empty());
+                std::thread::sleep(Duration::from_millis(90));
+                SendMessageW(map, WM_TIMER, MAP_TICK, 0);
+                UpdateWindow(map);
+                assert!((0.0..1.0).contains(&self.disk.transition.value.get()));
+            }
+        }
+
+        pub(in crate::ui) unsafe fn finish_map_motion(&self) {
+            let map = self.control(DISK_MAP);
+            if motion::enabled() {
+                std::thread::sleep(Duration::from_millis(MAP_DURATION as u64 + 10));
+                SendMessageW(map, WM_TIMER, MAP_TICK, 0);
+                SendMessageW(GetParent(map), WM_TIMER, SCOPE_TIMER, 0);
+            }
+            UpdateWindow(map);
+        }
+
         pub(in crate::ui) unsafe fn check_disk_alignment(&self, hwnd: HWND) {
             let bounds = |id| {
                 let mut b = RECT::default();
@@ -1130,7 +1504,7 @@ mod tests {
                 b
             };
             let map = bounds(DISK_MAP);
-            let list = bounds(PROGRAMS);
+            let list = bounds(self.disk_list());
             let [all, apps, files] = SCOPES.map(bounds);
             let paint = Paint {
                 dc: null_mut(),
@@ -1140,7 +1514,9 @@ mod tests {
             assert_eq!(bar.left, map.left + paint.px(TILE_INSET));
             assert_eq!(bar.right, map.right - paint.px(TILE_INSET));
             assert_eq!((all.left, files.right), (list.left, list.right));
-            assert_eq!((all.right, apps.right), (apps.left, files.left));
+            assert_eq!(all.right, apps.left);
+            assert_eq!(apps.right, files.left);
+            assert!(map.right < list.left);
         }
 
         pub(in crate::ui) unsafe fn test_disk_hover(&self) {
@@ -1157,7 +1533,6 @@ mod tests {
                     .1
             };
             let beta = tile(1);
-            let other = tile(2);
             let dpi = self.dpi.get();
             let inset = scale(8, dpi);
             let dc = CreateCompatibleDC(null_mut());
@@ -1168,11 +1543,10 @@ mod tests {
             let sample = || {
                 SendMessageW(map, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
                 let surface = GetPixel(dc, beta.left + inset, beta.top + inset);
-                let yellow = GetPixel(dc, other.left + inset, other.top + inset);
                 let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0) as i32;
                 SendMessageW(list, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
                 let legend = GetPixel(dc, scale(4, dpi), height + height / 2);
-                (surface & 255, legend & 255, yellow)
+                (surface & 255, legend & 255)
             };
             let tick = |duration| {
                 std::thread::sleep(duration);
@@ -1182,7 +1556,6 @@ mod tests {
                 sample()
             };
             let base = sample();
-            assert_eq!(base.2, OTHER);
             SendMessageW(
                 map,
                 WM_MOUSEMOVE,
@@ -1231,7 +1604,12 @@ mod tests {
                 meter(
                     &paint,
                     b,
-                    &[(10., SOFTWARE), (25., LARGE), (40., OTHER), (25., FREE)],
+                    &[
+                        (10., SOFTWARE),
+                        (25., LARGE),
+                        (40., OTHER),
+                        (25., FREE_TRACK),
+                    ],
                 );
                 for (x, expected) in [
                     (12, SOFTWARE),
@@ -1240,8 +1618,8 @@ mod tests {
                     (74, LARGE),
                     (75, OTHER),
                     (154, OTHER),
-                    (155, FREE),
-                    (199, FREE),
+                    (155, FREE_TRACK),
+                    (199, FREE_TRACK),
                 ] {
                     let pixel = GetPixel(dc, b.left + paint.px(x - 5), b.top + paint.px(3));
                     assert_eq!(pixel, expected, "DPI {dpi}, x {x}");
@@ -1260,13 +1638,84 @@ mod tests {
             letter: 'C',
             total: 100,
             free: 25,
+            reserved: 0,
+            recycled: None,
         };
+        let with_reserve = Usage::new(Drive { reserved: 10, ..d }, 25.);
+        assert_eq!((with_reserve.apps, with_reserve.other), (25., 40.));
         for (estimate, apps, other) in [(0., 0., 75.), (25., 25., 50.), (150., 75., 0.)] {
             let u = Usage::new(d, estimate);
             assert_eq!((u.apps, u.other), (apps, other));
             assert_eq!(estimate * u.factor + u.other + d.free as f64, 100.);
         }
     }
+    #[test]
+    fn file_sizes_preserve_explorer_precision() {
+        assert_eq!(file_size(2_680_748_567), "2.49 GB");
+        assert_eq!(file_size(2_685_177_856), "2.50 GB");
+        assert_eq!(file_size(123), "123 B");
+    }
+
+    #[test]
+    fn whole_drive_accounts_for_every_pixel_with_selectable_capacity_rows() {
+        let d = Drive {
+            letter: 'C',
+            total: 1000,
+            free: 320,
+            reserved: 19,
+            recycled: None,
+        };
+        let app = uninstall::sample_app("App", 'C', Some(65));
+        let tile = |bytes, app| files::Tile {
+            capacity: None,
+            app,
+            path: PathBuf::new(),
+            label: String::new(),
+            bytes,
+            logical: bytes,
+            system: false,
+            folder: false,
+            art: None,
+        };
+        let tiles = [
+            files::Tile::capacity(Capacity::Free, 320),
+            tile(300, None),
+            tile(184, None),
+            files::Tile::capacity(Capacity::Unaccounted, 112),
+            tile(65, Some((0, app.id))),
+            files::Tile::capacity(Capacity::Reserved, 19),
+        ];
+        let parts = Usage::new(d, 65.).parts(d, 484.);
+        assert_eq!(parts.map(|p| p.0), [65., 484., 19., 112., 320.]);
+        let mut rows = vec![];
+        overview_layout(&tiles, &parts, rect(0, 0, 1000, 1000), &mut rows);
+        assert_eq!(rows.len(), tiles.len());
+        let area = |r: RECT| (r.right - r.left) * (r.bottom - r.top);
+        let mut sum = 0;
+        for (i, r) in rows {
+            sum += area(r);
+            assert!((area(r) - tiles[i].bytes as i32 * 1000).abs() <= 1500);
+        }
+        assert_eq!(sum, 1_000_000);
+        let capped = Usage::new(d, 65.).parts(d, 1200.);
+        assert_eq!(capped.map(|p| p.0), [65., 596., 19., 0., 320.]);
+        let empty = Drive {
+            free: 1000,
+            reserved: 0,
+            ..d
+        };
+        let parts = Usage::new(empty, 0.).parts(empty, 0.);
+        let mut rows = vec![];
+        overview_layout(
+            &[files::Tile::capacity(Capacity::Free, 1000)],
+            &parts,
+            rect(0, 0, 1000, 1000),
+            &mut rows,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(area(rows[0].1), 1_000_000);
+    }
+
     #[test]
     fn tiles_cover_the_canvas_without_overlap() {
         for (w, h) in [(400, 300), (200, 400), (301, 151), (1, 1)] {

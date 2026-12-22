@@ -99,6 +99,25 @@ pub(super) fn color(hwnd: HWND, slot: u64, target: u32, immediate: bool) -> u32 
     }
 }
 
+pub(super) fn reset_colors(hwnd: HWND) {
+    unsafe {
+        if let Some(state) = GetPropW(hwnd, STATE).cast::<Feedback>().as_mut() {
+            KillTimer(hwnd, TICK);
+            state.running = false;
+            state.slots.clear();
+        }
+    }
+}
+
+pub(super) fn running(hwnd: HWND) -> bool {
+    unsafe {
+        GetPropW(hwnd, STATE)
+            .cast::<Feedback>()
+            .as_ref()
+            .is_some_and(|s| s.running)
+    }
+}
+
 pub(super) fn field(hwnd: HWND, over_surface: bool) -> u32 {
     let target = unsafe {
         if IsWindowEnabled(hwnd) == 0 {
@@ -159,9 +178,7 @@ unsafe extern "system" fn feedback_proc(
         return 0;
     }
     if (message == WM_SHOWWINDOW && w == 0) || message == LB_RESETCONTENT {
-        KillTimer(hwnd, TICK);
-        (*ptr).running = false;
-        (*ptr).slots.clear();
+        reset_colors(hwnd);
     }
     if edit {
         let old = GetPropW(hwnd, HOVER_PROPERTY);
@@ -211,10 +228,6 @@ impl Transition {
             }
         }
     }
-    pub fn reset(&self) {
-        self.flight.set(None);
-        self.value.set(0.);
-    }
 }
 
 const SLIDE_TIME: Duration = Duration::from_millis(280);
@@ -254,6 +267,20 @@ pub(super) struct Pill {
 }
 
 impl Pill {
+    pub fn snap(&self, parent: HWND, timer: usize, index: usize) {
+        self.edges.set([index as f32; 2]);
+        if self.slide.take().is_some() {
+            unsafe {
+                KillTimer(parent, timer);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn settled_at(&self, index: usize) -> bool {
+        self.slide.get().is_none() && self.edges.get() == [index as f32; 2]
+    }
+
     pub fn select(&self, parent: HWND, timer: usize, index: usize) {
         let to = index as f32;
         if self
@@ -271,9 +298,7 @@ impl Pill {
                     to,
                 }));
             } else {
-                self.edges.set([to; 2]);
-                self.slide.set(None);
-                KillTimer(parent, timer);
+                self.snap(parent, timer, index);
             }
         }
     }
@@ -329,7 +354,7 @@ impl Pill {
             bounds.bottom - pad,
         );
         let height = CONTROL_HEIGHT;
-        let (base, well) = if N == 2 {
+        let (base, well) = if matches!((GetDlgCtrlID(hwnd) - 1) as usize, LIST_MODE | DISK_MODE) {
             (CANVAS, PANEL)
         } else {
             (PANEL, CANVAS)

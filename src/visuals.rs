@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -49,10 +51,13 @@ impl Drop for Surface {
 // transparency for both legacy mask icons and modern alpha icons.
 pub struct IconImage {
     image: *mut GpImage,
-    _pixels: Vec<u32>,
+    pixels: Vec<u32>,
 }
 
 impl IconImage {
+    const PARGB: i32 = 0x000e_200b;
+    const ARGB: i32 = 0x0026_200a;
+
     pub fn new(icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> Option<Self> {
         use windows_sys::Win32::Graphics::Gdi::*;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -110,13 +115,19 @@ impl IconImage {
                 let alpha = 255 - (w & 255).saturating_sub(*p & 255);
                 *p = (*p & 0xffffff) | (alpha << 24);
             }
+            Self::from_pixels(n, pixels, Self::PARGB)
+        }
+    }
+
+    fn from_pixels(n: i32, mut pixels: Vec<u32>, format: i32) -> Option<Self> {
+        assert_eq!(pixels.len(), (n * n) as usize);
+        unsafe {
             let mut bitmap = null_mut();
-            const PARGB: i32 = 0x000e_200b;
             if GdipCreateBitmapFromScan0(
                 n,
                 n,
                 4 * n,
-                PARGB,
+                format,
                 pixels.as_mut_ptr().cast(),
                 &mut bitmap,
             ) != Ok
@@ -125,7 +136,7 @@ impl IconImage {
             }
             Some(Self {
                 image: bitmap.cast(),
-                _pixels: pixels,
+                pixels,
             })
         }
     }
@@ -134,6 +145,10 @@ impl IconImage {
         let Some(g) = Surface::new(dc) else {
             return false;
         };
+        self.render(&g, x, y, size)
+    }
+
+    fn render(&self, g: &Surface, x: i32, y: i32, size: i32) -> bool {
         unsafe {
             GdipSetPixelOffsetMode(g.0, PixelOffsetModeHalf);
             GdipSetInterpolationMode(g.0, InterpolationModeHighQualityBicubic);
@@ -170,22 +185,33 @@ fn reduced_icon_blends_a_hard_alpha_edge() {
             pixels.as_ptr().cast(),
         );
         assert!(!handle.is_null());
-        let image = IconImage::new(handle).unwrap();
-        DestroyIcon(handle);
+        let native = StockIcon(handle);
+        let image = IconImage::new(native.0).unwrap();
+        let scaled = native.scaled(13).unwrap();
         let dc = CreateCompatibleDC(null_mut());
         let bmp = CreateBitmap(13, 13, 1, 32, std::ptr::null());
         let old = SelectObject(dc, bmp);
         PatBlt(dc, 0, 0, 13, 13, BLACKNESS);
         assert!(image.draw(dc, 0, 0, 13));
         let sample = |x| GetPixel(dc, x, 6) & 255;
-        let values = (sample(2), sample(6), sample(10));
+        let direct = (sample(2), sample(6), sample(10));
+        PatBlt(dc, 0, 0, 13, 13, BLACKNESS);
+        assert_ne!(
+            DrawIconEx(dc, 0, 0, scaled.0, 13, 13, 0, null_mut(), DI_NORMAL),
+            0
+        );
+        let cached = (sample(2), sample(6), sample(10));
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);
-        assert!(
-            values.0 > 245 && (15..240).contains(&values.1) && values.2 < 10,
-            "{values:?}"
-        );
+        // Also catch double premultiplication in the cached Windows icon.
+        assert!(direct.1.abs_diff(cached.1) <= 2, "{direct:?} vs {cached:?}");
+        for values in [direct, cached] {
+            assert!(
+                values.0 > 245 && (15..240).contains(&values.1) && values.2 < 10,
+                "{values:?}"
+            );
+        }
     }
 }
 
@@ -257,11 +283,59 @@ impl Drop for Portrait {
     }
 }
 
+// Separable five-pixel box blur with replicated edge pixels. The running
+// sum keeps each RGB channel in a separate 16-bit lane (max 5 * 255).
+fn blur_icon(pixels: &mut [u32; 256]) {
+    for step in [1usize, 16, 1, 16, 1, 16] {
+        let prev = *pixels;
+        for line in 0..16 {
+            let base = if step == 1 { line * 16 } else { line };
+            let sample = |x: usize| {
+                let p = prev[base + x * step] as u64;
+                (p & 255) | ((p & 0xff00) << 8) | ((p & 0xff0000) << 16)
+            };
+            let mut sum = 3 * sample(0) + sample(1) + sample(2);
+            for x in 0usize..16 {
+                let b = (sum & 0xffff) / 5;
+                let g = ((sum >> 16) & 0xffff) / 5;
+                let r = (sum >> 32) / 5;
+                pixels[base + x * step] = (b | (g << 8) | (r << 16)) as u32;
+                sum -= sample(x.saturating_sub(2));
+                sum += sample((x + 3).min(15));
+            }
+        }
+    }
+}
+
+#[test]
+fn blur_matches_independent_channel_averages() {
+    let mut expected = std::array::from_fn(|i| (i as u32).wrapping_mul(0x7f5583fd));
+    let mut actual = expected;
+    blur_icon(&mut actual);
+    for step in [1usize, 16, 1, 16, 1, 16] {
+        let prev = expected;
+        for (i, value) in expected.iter_mut().enumerate() {
+            *value = 0;
+            let x = (i / step % 16) as i32;
+            for shift in [0, 8, 16] {
+                let sum: u32 = (-2..=2)
+                    .map(|dx| {
+                        let j = i + (x + dx).clamp(0, 15) as usize * step - x as usize * step;
+                        (prev[j] >> shift) & 255
+                    })
+                    .sum();
+                *value |= (sum / 5) << shift;
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
 // Cache a tiny, low-pass filtered copy of the software icon. Enlarging the
 // center crop through a rounded texture keeps the foreground text legible.
 pub struct IconBlur {
     image: *mut GpImage,
-    _storage: Box<[u32; 256]>,
+    pixels: Box<[u32; 256]>,
 }
 impl IconBlur {
     pub unsafe fn new(draw: impl FnOnce(HDC)) -> Option<Self> {
@@ -271,39 +345,30 @@ impl IconBlur {
             if dc.is_null() {
                 return None;
             }
-            let bitmap = CreateBitmap(16, 16, 1, 32, std::ptr::null());
+            let mut dib = BITMAPINFO::default();
+            dib.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -16,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bitmap.is_null() {
                 DeleteDC(dc);
                 return None;
             }
             let old = SelectObject(dc, bitmap);
             draw(dc);
+            GdiFlush();
             let mut pixels = Box::new([0u32; 256]);
-            for i in 0..256 {
-                let c = GetPixel(dc, (i % 16) as i32, (i / 16) as i32);
-                pixels[i] = ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255);
-            }
+            pixels.copy_from_slice(std::slice::from_raw_parts(bits.cast::<u32>(), 256));
             SelectObject(dc, old);
             DeleteObject(bitmap);
             DeleteDC(dc);
-            for step in [1usize, 16, 1, 16, 1, 16] {
-                let prev = *pixels;
-                for i in 0..256 {
-                    let x = (i / step % 16) as i32;
-                    let mut value = 0;
-                    for shift in [0, 8, 16] {
-                        let sum: u32 = (-2..=2)
-                            .map(|dx| {
-                                let j =
-                                    i + (x + dx).clamp(0, 15) as usize * step - x as usize * step;
-                                (prev[j] >> shift) & 255
-                            })
-                            .sum();
-                        value |= (sum / 5) << shift;
-                    }
-                    pixels[i] = value;
-                }
-            }
+            blur_icon(&mut pixels);
             for pixel in pixels.iter_mut() {
                 let mut value = 0xff000000;
                 for shift in [0, 8, 16] {
@@ -325,10 +390,16 @@ impl IconBlur {
             }
             Some(Self {
                 image: bitmap.cast(),
-                _storage: pixels,
+                pixels,
             })
         }
     }
+    // The smallest map cells only have room for a solid COLORREF.
+    pub fn center_color(&self) -> u32 {
+        let [b, g, r, _] = self.pixels[8 * 16 + 8].to_le_bytes();
+        u32::from_le_bytes([r, g, b, 0])
+    }
+
     pub fn draw(&self, dc: HDC, b: RECT, radius: i32, light: u8) {
         let Some(g) = Surface::new(dc) else { return };
         unsafe {
@@ -377,8 +448,11 @@ pub enum Glyph {
     Maximize,
     Restore,
     Close,
-    Toolbox,
-    Uninstall { force: bool },
+    Sidebar,
+    Uninstall,
+    RecycleBin,
+    EmptyRecycleBin,
+    ForceUninstall,
     Track,
     SignOut,
     Pause,
@@ -440,7 +514,130 @@ fn opaque_argb(color: u32) -> u32 {
 // Stroke width in the same 24-unit grid as the glyph outlines.
 const GLYPH_STROKE: f32 = 2.2;
 
+#[cfg(test)]
+#[test]
+fn windows_folder_and_bin_icons_draw_at_menu_and_map_sizes() {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let _com = crate::system::shell_apartment().unwrap();
+    let _lib = GraphicsLibrary::start().unwrap();
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let bmp = CreateBitmap(40, 40, 1, 32, std::ptr::null());
+        let old = SelectObject(dc, bmp);
+        let sizes = [12, 16, 19, 24, 38];
+        for size in sizes {
+            for glyph in [Glyph::Folder, Glyph::RecycleBin, Glyph::EmptyRecycleBin] {
+                PatBlt(dc, 0, 0, 40, 40, BLACKNESS);
+                assert!(draw_stock_icon(dc, 0, 0, size, glyph));
+                assert!((0..size).any(|x| GetPixel(dc, x, size / 2) != 0));
+                assert_eq!(GetPixel(dc, 39, 39), 0);
+            }
+        }
+        assert_eq!(
+            STOCK_ICONS.with_borrow(|cache| cache.len()),
+            sizes.len() * 3
+        );
+        reset_stock_icons();
+        assert!(STOCK_ICONS.with_borrow(|cache| cache.is_empty()));
+        assert!(draw_stock_icon(dc, 0, 0, 19, Glyph::Folder));
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+}
+
+struct StockIcon(windows_sys::Win32::UI::WindowsAndMessaging::HICON);
+
+impl StockIcon {
+    // DrawIconEx stretches without filtering. Resample the transparent pixels
+    // once, then let Windows composite an exact-size icon on any background.
+    fn scaled(&self, size: i32) -> Option<Self> {
+        if !(1..=512).contains(&size) {
+            return None;
+        }
+        let source = IconImage::new(self.0)?;
+        let target =
+            IconImage::from_pixels(size, vec![0; (size * size) as usize], IconImage::ARGB)?;
+        unsafe {
+            let mut graphics = null_mut();
+            if GdipGetImageGraphicsContext(target.image, &mut graphics) != Ok {
+                return None;
+            }
+            let surface = Surface(graphics);
+            if !source.render(&surface, 0, 0, size) {
+                return None;
+            }
+            drop(surface);
+            // Pass straight ARGB to CreateIcon. Using premultiplied pixels here
+            // would apply alpha twice and leave dark rims on light backgrounds.
+            let mask = vec![0u8; ((size + 31) / 32 * 4 * size) as usize];
+            let icon = windows_sys::Win32::UI::WindowsAndMessaging::CreateIcon(
+                null_mut(),
+                size,
+                size,
+                1,
+                32,
+                mask.as_ptr(),
+                target.pixels.as_ptr().cast(),
+            );
+            (!icon.is_null()).then(|| Self(icon))
+        }
+    }
+}
+
+impl Drop for StockIcon {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0) };
+    }
+}
+
+thread_local! {
+    // One native handle per Shell icon and size, shared by every folder row,
+    // map tile and action. Never query the filesystem from the paint loop.
+    static STOCK_ICONS: RefCell<HashMap<(i32, i32), Option<StockIcon>>> = RefCell::default();
+}
+
+pub fn reset_stock_icons() {
+    STOCK_ICONS.with_borrow_mut(|cache| cache.clear());
+}
+
+fn draw_stock_icon(dc: HDC, x: i32, y: i32, size: i32, glyph: Glyph) -> bool {
+    use windows_sys::Win32::UI::Shell::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+    let id = match glyph {
+        Glyph::Folder => SIID_FOLDER,
+        Glyph::RecycleBin => SIID_RECYCLERFULL,
+        Glyph::EmptyRecycleBin => SIID_RECYCLER,
+        _ => return false,
+    };
+    let key = (id, size);
+    let draw = |icon: &Option<StockIcon>| {
+        icon.as_ref().is_some_and(|icon| unsafe {
+            DrawIconEx(dc, x, y, icon.0, size, size, 0, null_mut(), DI_NORMAL) != 0
+        })
+    };
+    if let Some(drawn) = STOCK_ICONS.with_borrow(|cache| cache.get(&key).map(draw)) {
+        return drawn;
+    }
+    // Shell calls can dispatch window messages, so hold no cache borrow here.
+    let mut info = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    let hr = unsafe { SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &mut info) };
+    let icon = (hr >= 0 && !info.hIcon.is_null()).then(|| {
+        let native = StockIcon(info.hIcon);
+        native.scaled(size).unwrap_or(native)
+    });
+    let drawn = draw(&icon);
+    STOCK_ICONS.with_borrow_mut(|cache| cache.insert(key, icon));
+    drawn
+}
+
 pub fn glyph(dc: HDC, x: i32, y: i32, size: i32, color: u32, glyph: Glyph) {
+    if draw_stock_icon(dc, x, y, size, glyph) {
+        return;
+    }
     let Some(surface) = Surface::new(dc) else {
         return;
     };
@@ -484,13 +681,14 @@ pub fn glyph(dc: HDC, x: i32, y: i32, size: i32, color: u32, glyph: Glyph) {
                 icon.line(&[(5.5, 5.5), (18.5, 18.5)]);
                 icon.line(&[(18.5, 5.5), (5.5, 18.5)]);
             }
-            Glyph::Toolbox => {
-                icon.rounded(2.8, 7., 18.4, 13., 2.5);
-                icon.line(&[(8., 7.), (8., 4.), (16., 4.), (16., 7.)]);
-                icon.line(&[(3., 12.), (21., 12.)]);
-                icon.line(&[(12., 12.), (12., 14.5)]);
+            Glyph::Sidebar => {
+                icon.rounded(2.5, 3.5, 19., 17., 3.5);
+                icon.line(&[(9., 3.5), (9., 20.5)]);
             }
-            Glyph::Uninstall { force } => {
+            Glyph::Uninstall
+            | Glyph::ForceUninstall
+            | Glyph::RecycleBin
+            | Glyph::EmptyRecycleBin => {
                 icon.line(&[(3., 6.), (21., 6.)]);
                 icon.line(&[(9., 6.), (9., 3.), (15., 3.), (15., 6.)]);
                 icon.line(&[
@@ -501,7 +699,7 @@ pub fn glyph(dc: HDC, x: i32, y: i32, size: i32, color: u32, glyph: Glyph) {
                     (18., 20.),
                     (19., 6.),
                 ]);
-                if force {
+                if matches!(glyph, Glyph::ForceUninstall) {
                     icon.line(&[(9.5, 11.), (14.5, 16.)]);
                     icon.line(&[(14.5, 11.), (9.5, 16.)]);
                 } else {
@@ -589,27 +787,55 @@ pub fn glyph(dc: HDC, x: i32, y: i32, size: i32, color: u32, glyph: Glyph) {
                 icon.rounded(13.8, 13.8, 7.2, 7.2, 1.8);
             }
             Glyph::Folder => {
-                icon.line(&[
-                    (3., 19.),
-                    (3., 5.),
-                    (10., 5.),
-                    (12., 8.),
-                    (21., 8.),
-                    (21., 19.),
-                    (3., 19.),
+                icon.contour(&[
+                    (3., 16.5),
+                    (3., 7.2),
+                    (3., 4.5),
+                    (5.7, 4.5),
+                    (8.4, 4.5),
+                    (9.6, 4.5),
+                    (10.5, 5.5),
+                    (11.7, 6.8),
+                    (12.4, 7.5),
+                    (13.6, 7.5),
+                    (18.3, 7.5),
+                    (21., 7.5),
+                    (21., 10.2),
+                    (21., 16.5),
+                    (21., 19.5),
+                    (18., 19.5),
+                    (6., 19.5),
+                    (3., 19.5),
+                    (3., 16.5),
                 ]);
-                icon.line(&[(3., 11.), (21., 11.)]);
+                icon.line(&[(3.6, 11.), (20.4, 11.)]);
             }
             Glyph::Document => {
-                icon.line(&[
+                icon.contour(&[
+                    (5., 18.),
+                    (5., 6.),
                     (5., 3.),
-                    (13., 3.),
-                    (19., 9.),
+                    (8., 3.),
+                    (12., 3.),
+                    (13.1, 3.),
+                    (13.9, 3.8),
+                    (18.2, 8.1),
+                    (19., 8.9),
+                    (19., 10.),
+                    (19., 18.),
                     (19., 21.),
+                    (16., 21.),
+                    (8., 21.),
                     (5., 21.),
-                    (5., 3.),
+                    (5., 18.),
                 ]);
-                icon.line(&[(13., 3.), (13., 9.), (19., 9.)]);
+                icon.contour(&[
+                    (12.8, 3.6),
+                    (12.8, 7.),
+                    (12.8, 9.2),
+                    (15., 9.2),
+                    (18.5, 9.2),
+                ]);
                 icon.line(&[(9., 13.), (15., 13.)]);
                 icon.line(&[(9., 17.), (13., 17.)]);
             }
@@ -663,6 +889,26 @@ struct Outline {
 }
 
 impl Outline {
+    // First point, then straight endpoint / quadratic control / curved endpoint.
+    fn contour(&self, points: &[(f32, f32)]) {
+        let mut line = vec![points[0]];
+        for part in points[1..].chunks(3) {
+            let (x, y) = part[0];
+            line.push((x, y));
+            if let [_, (cx, cy), (end_x, end_y)] = *part {
+                for step in 1..=6 {
+                    let t = step as f32 / 6.;
+                    let u = 1. - t;
+                    line.push((
+                        u * u * x + 2. * u * t * cx + t * t * end_x,
+                        u * u * y + 2. * u * t * cy + t * t * end_y,
+                    ));
+                }
+            }
+        }
+        self.line(&line);
+    }
+
     fn line(&self, points: &[(f32, f32)]) {
         let points: Vec<_> = points
             .iter()

@@ -18,7 +18,13 @@ fn wide_path(path: &Path) -> Vec<u16> {
 }
 
 // FindFirstChangeNotification handles must be released with FindCloseChangeNotification.
-struct Watch(usize);
+pub(super) struct Watch(usize);
+
+impl Watch {
+    pub(super) fn changed(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0 as HANDLE, 0) != WAIT_TIMEOUT }
+    }
+}
 impl Drop for Watch {
     fn drop(&mut self) {
         unsafe {
@@ -33,6 +39,7 @@ pub(crate) struct Catalog {
     pub data: std::collections::HashMap<Id, Vec<storage::Directory>>,
     drives: Vec<char>,
     watches: Vec<Watch>,
+    pub sizes: storage::SizeCache,
     history: Vec<(usize, usize)>,
     lifetime: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -82,10 +89,8 @@ impl Catalog {
             || self.history.iter().any(|&(_, event)| unsafe {
                 WaitForSingleObject(event as HANDLE, 0) != WAIT_TIMEOUT
             })
-            || self
-                .watches
-                .iter()
-                .any(|w| unsafe { WaitForSingleObject(w.0 as HANDLE, 0) != WAIT_TIMEOUT })
+            || self.watches.iter().any(Watch::changed)
+            || self.sizes.changed()
     }
 
     fn watch(&mut self, path: &Path, app: bool) {
@@ -102,27 +107,34 @@ impl Catalog {
         }
     }
 
-    pub(super) fn watch_data(&mut self, path: &Path, subtree: bool) {
-        let flags = FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_SIZE
-            | if subtree {
-                0
-            } else {
-                FILE_NOTIFY_CHANGE_LAST_WRITE
-            };
-        let handle = unsafe {
-            FindFirstChangeNotificationW(wide_path(path).as_ptr(), subtree.into(), flags)
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            self.watches.push(Watch(handle as usize));
+    pub(super) fn watch_config(&mut self, path: &Path) {
+        if let Some(watch) = watch_data(path, false) {
+            self.watches.push(watch);
         }
     }
 }
 
+pub(super) fn watch_data(path: &Path, subtree: bool) -> Option<Watch> {
+    let flags = FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_SIZE
+        | if subtree {
+            FILE_NOTIFY_CHANGE_ATTRIBUTES
+        } else {
+            FILE_NOTIFY_CHANGE_LAST_WRITE
+        };
+    let handle =
+        unsafe { FindFirstChangeNotificationW(wide_path(path).as_ptr(), subtree.into(), flags) };
+    (handle != INVALID_HANDLE_VALUE).then(|| Watch(handle as usize))
+}
+
 fn local_roots(drives: &[char]) -> Vec<(PathBuf, usize)> {
+    let com = system::shell_apartment();
     let mut roots = Vec::new();
     for id in [CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY] {
+        if com.is_err() {
+            break;
+        }
         let mut path = [0; 260];
         if unsafe { SHGetFolderPathW(null_mut(), id as i32, null_mut(), 0, path.as_mut_ptr()) } == 0
         {

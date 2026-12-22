@@ -1,6 +1,7 @@
 use super::*;
 
 const BODY: i32 = 10;
+pub(super) const DIAMETER: i32 = 36;
 
 #[repr(C, align(4))]
 struct Template {
@@ -18,6 +19,7 @@ struct Dialog<'a> {
     dpi: i32,
     font: HFONT,
     brush: HBRUSH,
+    motion: popup_motion::DialogMotion,
 }
 
 impl Drop for Dialog<'_> {
@@ -58,6 +60,7 @@ pub(super) fn show(parent: HWND, text: &str, style: u32) -> i32 {
         dpi: 96,
         font: null_mut(),
         brush: unsafe { CreateSolidBrush(FIELD) },
+        motion: popup_motion::DialogMotion::default(),
     };
     let result = unsafe {
         DialogBoxIndirectParamW(
@@ -77,9 +80,14 @@ pub(super) fn show(parent: HWND, text: &str, style: u32) -> i32 {
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
     if message == WM_INITDIALOG {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, l);
         let state = &mut *(l as *mut Dialog<'_>);
-        return state.initialize(hwnd);
+        let owner = GetWindow(hwnd, GW_OWNER);
+        state.dpi = GetDpiForWindow(if owner.is_null() { hwnd } else { owner }).max(96) as i32;
+        state.font = font(14, 400, state.dpi);
+        // Child creation and window positioning can reenter the dialog procedure.
+        let state = &*state;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, l);
+        return state.initialize(hwnd, owner);
     }
     let Some(state) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Dialog<'_>).as_ref() else {
         return 0;
@@ -118,28 +126,36 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_COMMAND if matches!((w & 0xffff) as i32, IDOK | IDYES | IDNO | IDCANCEL) => {
             let action = (w & 0xffff) as i32;
-            popup_motion::hide(hwnd);
-            if state.confirm && action == IDOK {
-                EndDialog(hwnd, state.default as isize);
+            let result = if state.confirm && action == IDOK {
+                state.default
             } else {
-                EndDialog(hwnd, action as isize);
-            }
+                action
+            };
+            state.motion.close(hwnd, result);
             1
         }
         WM_CLOSE => {
-            popup_motion::hide(hwnd);
-            EndDialog(hwnd, IDCANCEL as isize);
+            state.motion.close(hwnd, IDCANCEL);
             1
+        }
+        WM_WINDOWPOSCHANGED => {
+            state.motion.sync(hwnd);
+            0
+        }
+        WM_TIMER if w == popup_motion::TIMER_ID => {
+            state.motion.tick(hwnd);
+            1
+        }
+        WM_DESTROY => {
+            state.motion.destroy(hwnd);
+            0
         }
         _ => 0,
     }
 }
 
 impl Dialog<'_> {
-    unsafe fn initialize(&mut self, hwnd: HWND) -> isize {
-        let owner = GetWindow(hwnd, GW_OWNER);
-        self.dpi = GetDpiForWindow(if owner.is_null() { hwnd } else { owner }).max(96) as i32;
-        self.font = font(14, 400, self.dpi);
+    unsafe fn initialize(&self, hwnd: HWND, owner: HWND) -> isize {
         let p = |value| scale(value, self.dpi);
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -256,8 +272,9 @@ impl Dialog<'_> {
         }
         SendMessageW(hwnd, DM_SETDEFID, self.default as usize, 0);
         SetFocus(GetDlgItem(hwnd, self.default));
-        round_popup_window(hwnd);
-        popup_motion::watch(hwnd);
+        disable_system_popup_border(hwnd);
+        frame::round_surface(hwnd, DIAMETER);
+        self.motion.open(hwnd);
         0
     }
 
@@ -358,4 +375,133 @@ unsafe extern "system" fn scroll_text(
         return 0;
     }
     DefSubclassProc(hwnd, message, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "opens only the confirmation for a sample drive and presses Cancel"]
+    fn cancel_empty_bin() {
+        let _graphics = GraphicsLibrary::start();
+        let (owner, _ui) = create_main_window().unwrap();
+        let drive = disk::Drive {
+            letter: 'D',
+            total: 100 << 30,
+            free: 20 << 30,
+            reserved: 0,
+            recycled: Some(13 << 30),
+        };
+        unsafe {
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            let target = owner as usize;
+            let observer = std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(3) {
+                    let dialog = GetLastActivePopup(target as HWND);
+                    let cancel = GetDlgItem(dialog, IDNO);
+                    if dialog != target as HWND && !cancel.is_null() && IsWindowVisible(dialog) != 0
+                    {
+                        std::thread::sleep(Duration::from_millis(210));
+                        let text = window_text(GetDlgItem(dialog, BODY));
+                        PostMessageW(cancel, BM_CLICK, 0, 0);
+                        return text;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                String::new()
+            });
+            assert!(!drive.confirm_empty(owner));
+            let prompt = observer.join().unwrap();
+            assert!(
+                prompt.contains("D 盘")
+                    && prompt.contains("13.0 GB")
+                    && prompt.contains("永久删除"),
+                "{prompt}"
+            );
+            assert_ne!(IsWindowEnabled(owner), 0);
+            DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens and cancels a real modal confirmation on the Windows desktop"]
+    fn modal_shadow_and_transition() {
+        let _graphics = GraphicsLibrary::start();
+        let (owner, _ui) = create_main_window().unwrap();
+        unsafe {
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            UpdateWindow(owner);
+            let target = owner as usize;
+            let observer = std::thread::spawn(move || {
+                let owner = target as HWND;
+                let start = Instant::now();
+                let mut opening = false;
+                let mut closing = false;
+                let mut cancelled = false;
+                let mut shadow = null_mut();
+                let mut rounded = false;
+                let mut aligned = false;
+                let mut locked = true;
+                while start.elapsed() < Duration::from_secs(3) {
+                    let hwnd = GetLastActivePopup(owner);
+                    if hwnd != owner
+                        && IsWindowVisible(hwnd) != 0
+                        && !GetDlgItem(hwnd, IDNO).is_null()
+                    {
+                        let enabled = IsWindowEnabled(owner) != 0;
+                        let mut alpha = 255;
+                        GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, null_mut());
+                        // A fully faded dialog may still have WS_VISIBLE during EndDialog.
+                        locked &=
+                            !enabled || (cancelled && (alpha == 0 || IsWindowVisible(hwnd) == 0));
+                        if cancelled {
+                            closing |= alpha < 255;
+                        } else if alpha < 255 {
+                            opening = true;
+                        } else if start.elapsed() >= Duration::from_millis(320) {
+                            shadow = GetWindow(hwnd, GW_HWNDNEXT);
+                            let mut a = RECT::default();
+                            let mut b = RECT::default();
+                            GetWindowRect(hwnd, &mut a);
+                            GetWindowRect(shadow, &mut b);
+                            let rgn = CreateRectRgn(0, 0, 0, 0);
+                            rounded = GetWindowRgn(hwnd, rgn) != 0
+                                && PtInRegion(rgn, 0, 0) == 0
+                                && PtInRegion(rgn, (a.right - a.left) / 2, 0) != 0;
+                            DeleteObject(rgn);
+                            let flags = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+                            aligned = IsWindowVisible(shadow) != 0
+                                && GetWindowLongPtrW(shadow, GWL_EXSTYLE) as u32 & flags == flags
+                                && b.left < a.left
+                                && b.right > a.right
+                                && b.top < a.top
+                                && b.bottom > a.bottom;
+                            PostMessageW(GetDlgItem(hwnd, IDNO), BM_CLICK, 0, 0);
+                            cancelled = true;
+                        }
+                    } else if cancelled {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                (opening, closing, rounded, aligned, locked, shadow as usize)
+            });
+            let result = show(
+                owner,
+                "删除整个文件夹及其所有内容？\n\nC:\\Example\\Temp\n\n图中仅统计部分空间。未显示的文件和子文件夹也会一起删除。Windows 会优先使用回收站。",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            );
+            let (opening, closing, rounded, aligned, locked, shadow) = observer.join().unwrap();
+            assert_eq!(result, IDNO);
+            assert!(locked && IsWindowEnabled(owner) != 0);
+            assert!(rounded && aligned, "region {rounded}, shadow {aligned}");
+            assert_eq!(IsWindow(shadow as HWND), 0);
+            if motion::enabled() {
+                assert!(opening && closing, "opening {opening}, closing {closing}");
+            }
+            DestroyWindow(owner);
+        }
+    }
 }

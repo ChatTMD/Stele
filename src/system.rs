@@ -3,6 +3,7 @@ use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::LazyLock;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Cryptography::*;
@@ -32,6 +33,24 @@ pub const SCHEDULER_ERROR: u32 = 0x2000_0002;
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+// Shell extensions use COM on the calling thread. The guard cannot be sent
+// to a different thread, and balances both S_OK and S_FALSE on every exit.
+pub(crate) struct ShellApartment(std::marker::PhantomData<*mut ()>);
+
+pub(crate) fn shell_apartment() -> Result<ShellApartment, u32> {
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    if hr < 0 {
+        return Err(hr as u32);
+    }
+    Ok(ShellApartment(std::marker::PhantomData))
+}
+
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -240,13 +259,19 @@ pub struct Status {
     pub pause: PauseState,
 }
 
+pub const WINDOWS_11_BUILD: u32 = 22000;
+
+pub fn windows_build() -> Option<u32> {
+    static BUILD: LazyLock<Option<u32>> = LazyLock::new(|| {
+        let key = Key::open(VERSION_KEY).ok()??;
+        key.string("CurrentBuild").ok()??.parse().ok()
+    });
+    *BUILD
+}
+
 pub fn status() -> Status {
-    let version = Key::open(VERSION_KEY).ok().flatten();
-    let build = version
-        .and_then(|key| key.string("CurrentBuild").ok().flatten())
-        .and_then(|version| version.parse::<u32>().ok());
-    let windows = match build {
-        Some(22000..) => "Windows 11",
+    let windows = match windows_build() {
+        Some(WINDOWS_11_BUILD..) => "Windows 11",
         Some(10240..) => "Windows 10",
         _ => "Windows",
     };
@@ -685,7 +710,23 @@ pub fn open_settings(parent: HWND, uri: &str) -> Result<(), u32> {
     shell(parent, "open", &wide(uri), None).map(|_| ())
 }
 
+pub fn is_recycle_bin(path: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        && parts.next() == Some(Component::RootDir)
+        && matches!(parts.next(), Some(Component::Normal(name)) if name.eq_ignore_ascii_case("$Recycle.Bin"))
+        && parts.next().is_none()
+}
+
+const RECYCLE_BIN: &str = "shell:RecycleBinFolder";
+
 pub fn open_folder(parent: HWND, path: &std::path::Path) -> Result<(), u32> {
+    // The drive-root path is an accounting key. Explorer displays recycled
+    // items and their original names through the virtual shell folder.
+    if is_recycle_bin(path) {
+        return shell(parent, "open", &wide(RECYCLE_BIN), None).map(|_| ());
+    }
     if !path.is_absolute() || !path.is_dir() {
         return Err(ERROR_PATH_NOT_FOUND);
     }
@@ -716,18 +757,14 @@ fn with_file_item(
     action: impl FnOnce(*const Common::ITEMIDLIST) -> i32,
 ) -> Result<(), u32> {
     let file = file_path(path)?;
+    let _com = shell_apartment()?;
     unsafe {
-        let init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        if init < 0 {
-            return Err(init as u32);
-        }
         let mut item = null_mut();
         let mut hr = SHParseDisplayName(file.as_ptr(), null_mut(), &mut item, 0, null_mut());
         if hr >= 0 {
             hr = action(item);
             CoTaskMemFree(item.cast());
         }
-        CoUninitialize();
         if hr < 0 { Err(hr as u32) } else { Ok(()) }
     }
 }
@@ -758,6 +795,7 @@ fn shell(
     file: &[u16],
     args: Option<&[u16]>,
 ) -> Result<Option<Handle>, u32> {
+    let _com = shell_apartment()?;
     let verb = wide(verb);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -805,6 +843,47 @@ impl Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bin_alias_resolves_to_the_virtual_folder_on_a_worker() {
+        assert!(is_recycle_bin(std::path::Path::new(r"D:\$RECYCLE.BIN")));
+        for path in [
+            r"C:\data\$Recycle.Bin",
+            r"C:\$Recycle.Bin\child",
+            r"C:$Recycle.Bin",
+            r"\\host\share\$Recycle.Bin",
+        ] {
+            assert!(!is_recycle_bin(std::path::Path::new(path)));
+        }
+        std::thread::spawn(|| unsafe {
+            let _outer = shell_apartment().unwrap();
+            let mut known = null_mut();
+            let mut parsed = null_mut();
+            {
+                let _inner = shell_apartment().unwrap();
+                assert_eq!(
+                    SHParseDisplayName(
+                        wide(RECYCLE_BIN).as_ptr(),
+                        null_mut(),
+                        &mut parsed,
+                        0,
+                        null_mut()
+                    ),
+                    0
+                );
+            }
+            assert_eq!(
+                SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, null_mut(), &mut known),
+                0
+            );
+            let same = ILIsEqual(known, parsed);
+            CoTaskMemFree(known.cast());
+            CoTaskMemFree(parsed.cast());
+            assert_ne!(same, 0);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn explorer_target_is_the_exact_file_including_spaces_and_commas() {

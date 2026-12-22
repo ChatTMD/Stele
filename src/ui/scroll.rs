@@ -140,7 +140,7 @@ impl List<'_> {
                             ODS_SELECTED
                         } else {
                             0
-                        } | if self.id == PROGRAMS
+                        } | if matches!(self.id, PROGRAMS | FILE_LIST)
                             && self.ui.disk.active.get()
                             && self.ui.disk.hot.get() == Some(index as usize)
                         {
@@ -160,7 +160,7 @@ impl List<'_> {
     }
 }
 
-// Native list controls expose row offsets only. All three page lists share
+// Native list controls expose row offsets only. All page lists share
 // the same pixel position for drawing, the thumb, hover, clicks and menus.
 pub(super) unsafe extern "system" fn list_proc(
     hwnd: HWND,
@@ -174,6 +174,7 @@ pub(super) unsafe extern "system" fn list_proc(
     let id = (GetDlgCtrlID(hwnd) - 1) as usize;
     let (index, bar) = match id {
         PROGRAMS => (0, PROGRAM_SCROLL),
+        FILE_LIST => (3, FILE_SCROLL),
         START_LIST => (1, START_SCROLL),
         _ => (2, PROFILE_SCROLL),
     };
@@ -300,7 +301,7 @@ pub(super) unsafe extern "system" fn list_proc(
                     if message == WM_LBUTTONDOWN {
                         ui.toggle_startup(parent, row);
                     }
-                } else if message == WM_LBUTTONDBLCLK && id == PROGRAMS {
+                } else if message == WM_LBUTTONDBLCLK && matches!(id, PROGRAMS | FILE_LIST) {
                     ui.command(parent, id, LBN_DBLCLK);
                 }
                 if id == PROFILES {

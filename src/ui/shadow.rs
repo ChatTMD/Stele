@@ -1,18 +1,41 @@
 use super::*;
 
-// The main window uses a region for consistent corners on Windows 10 and 11.
+// Native windows use a region for consistent corners on Windows 10 and 11.
 // Keep the soft outer pixels in a separate click-through surface behind it.
 const SPREAD: i32 = 30;
 const OFFSET: i32 = 4;
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Main,
+    Dialog,
+}
+
+impl Surface {
+    fn diameter(self) -> i32 {
+        match self {
+            Self::Main => frame::DIAMETER,
+            Self::Dialog => dialog::DIAMETER,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Shadow {
     window: Cell<HWND>,
-    rendered: Cell<Option<(i32, i32, i32)>>,
+    rendered: Cell<Option<(i32, i32, i32, u8)>>,
 }
 
 impl Shadow {
     pub(super) unsafe fn sync(&self, main: HWND, dpi: i32) {
+        self.update(main, dpi, Surface::Main, 255);
+    }
+
+    pub(super) unsafe fn sync_dialog(&self, hwnd: HWND, alpha: u8) {
+        self.update(hwnd, GetDpiForWindow(hwnd) as i32, Surface::Dialog, alpha);
+    }
+
+    unsafe fn update(&self, main: HWND, dpi: i32, surface: Surface, opacity: u8) {
         let mut window = self.window.get();
         if IsWindowVisible(main) == 0 || IsIconic(main) != 0 || IsZoomed(main) != 0 {
             if !window.is_null() && IsWindowVisible(window) != 0 {
@@ -37,7 +60,7 @@ impl Shadow {
                 0,
                 0,
                 0,
-                null_mut(),
+                GetWindow(main, GW_OWNER),
                 null_mut(),
                 GetModuleHandleW(null()),
                 null(),
@@ -56,10 +79,10 @@ impl Shadow {
             cx: bounds.right - bounds.left + pad * 2,
             cy: bounds.bottom - bounds.top + pad * 2,
         };
-        let key = (size.cx, size.cy, dpi);
+        let key = (size.cx, size.cy, dpi, opacity);
         // Moving the window only repositions the cached layered bitmap.
         if self.rendered.get() != Some(key) {
-            if !render(window, pos, size, dpi) {
+            if !render(window, pos, size, dpi, surface, opacity) {
                 ShowWindow(window, SW_HIDE);
                 return;
             }
@@ -90,7 +113,14 @@ impl Shadow {
     }
 }
 
-unsafe fn render(window: HWND, pos: POINT, size: SIZE, dpi: i32) -> bool {
+unsafe fn render(
+    window: HWND,
+    pos: POINT,
+    size: SIZE,
+    dpi: i32,
+    surface: Surface,
+    opacity: u8,
+) -> bool {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -118,12 +148,12 @@ unsafe fn render(window: HWND, pos: POINT, size: SIZE, dpi: i32) -> bool {
     }
     let pixels =
         std::slice::from_raw_parts_mut(bits.cast::<u32>(), size.cx as usize * size.cy as usize);
-    raster(pixels, size.cx as usize, dpi);
+    raster(pixels, size.cx as usize, dpi, surface);
     let old = SelectObject(dc, bitmap);
     let alpha = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
-        SourceConstantAlpha: 255,
+        SourceConstantAlpha: opacity,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     let result = UpdateLayeredWindow(
@@ -145,16 +175,20 @@ unsafe fn render(window: HWND, pos: POINT, size: SIZE, dpi: i32) -> bool {
 
 // Sample distance to a rounded rectangle. Mirror the corners and fill constant
 // spans so only the small corner patches need per-pixel distance calculations.
-fn raster(pixels: &mut [u32], width: usize, dpi: i32) {
+fn raster(pixels: &mut [u32], width: usize, dpi: i32, surface: Surface) {
     let height = pixels.len() / width;
-    let radius = scale(frame::DIAMETER, dpi) as f32 / 2.;
+    let radius = (scale(surface.diameter(), dpi) / 2) as f32;
     let inset = scale(SPREAD, dpi) as f32 + radius;
     let span = (inset.ceil() as usize).min(width / 2);
     let alpha = |distance: f32| {
         let d = (distance * 96. / dpi as f32).max(0.);
         // A narrow contact shadow sits over a wider, lighter penumbra.
+        let strength = match surface {
+            Surface::Main => 1.,
+            Surface::Dialog => 1.55,
+        };
         let a = 32. * (-0.5 * (d / 4.).powi(2)).exp() + 48. * (-0.5 * (d / 9.).powi(2)).exp();
-        (a.round() as u32) << 24
+        ((a * strength).round() as u32) << 24
     };
     for y in 0..height.div_ceil(2) {
         let dy = (inset - y as f32 - 0.5).max(0.);
@@ -173,16 +207,20 @@ fn raster(pixels: &mut [u32], width: usize, dpi: i32) {
         }
         pixels.copy_within(start..start + width, (height - y - 1) * width);
     }
-    smooth_edges(pixels, width, dpi);
+    smooth_edges(pixels, width, dpi, surface);
 }
 
 // The main window is vertically offset from the shadow. Integrate partial
 // pixel coverage against the arc and composite over the cached black shadow.
-fn smooth_edges(pixels: &mut [u32], width: usize, dpi: i32) {
+fn smooth_edges(pixels: &mut [u32], width: usize, dpi: i32, surface: Surface) {
     let height = pixels.len() / width;
     let pad = scale(SPREAD, dpi) as usize;
     let offset = scale(OFFSET, dpi) as usize;
-    let radius = scale(frame::DIAMETER, dpi) / 2;
+    let radius = scale(surface.diameter(), dpi) / 2;
+    let (left, right) = match surface {
+        Surface::Main => (BG, CANVAS),
+        Surface::Dialog => (FIELD, FIELD),
+    };
     if width < 2 * (pad + radius as usize) || height < 2 * (pad + radius as usize) {
         return;
     }
@@ -201,7 +239,7 @@ fn smooth_edges(pixels: &mut [u32], width: usize, dpi: i32) {
                 pad - offset + y as usize,
                 height - pad - offset - 1 - y as usize,
             ] {
-                for (col, ink) in [(pad + x, BG), (width - pad - x - 1, CANVAS)] {
+                for (col, ink) in [(pad + x, left), (width - pad - x - 1, right)] {
                     let pixel = &mut pixels[row * width + col];
                     let shadow = (*pixel >> 24) as f32;
                     let a = (255. * coverage + shadow * (1. - coverage)).round() as u32;
@@ -218,24 +256,26 @@ mod tests {
     use super::*;
     #[test]
     fn every_corner_blends_between_the_shadow_and_the_frame() {
-        for dpi in [96, 120, 144, 168, 192] {
-            let pad = scale(SPREAD, dpi) as usize;
-            let offset = scale(OFFSET, dpi) as usize;
-            let radius = scale(frame::DIAMETER, dpi) as usize / 2;
-            let w = pad * 6;
-            let mut pixels = vec![0; w * w];
-            raster(&mut pixels, w, dpi);
-            for row in [pad - offset, w - pad - offset - 1] {
-                for side in [false, true] {
-                    let mut partial = 0;
-                    for x in 0..radius {
-                        let col = if side { w - pad - 1 - x } else { pad + x };
-                        let c = pixels[row * w + col];
-                        if (81..255).contains(&(c >> 24)) {
-                            partial += 1;
+        for surface in [Surface::Main, Surface::Dialog] {
+            for dpi in [96, 120, 144, 168, 192] {
+                let pad = scale(SPREAD, dpi) as usize;
+                let offset = scale(OFFSET, dpi) as usize;
+                let radius = scale(surface.diameter(), dpi) as usize / 2;
+                let w = pad * 6;
+                let mut pixels = vec![0; w * w];
+                raster(&mut pixels, w, dpi, surface);
+                for row in [pad - offset, w - pad - offset - 1] {
+                    for side in [false, true] {
+                        let mut partial = 0;
+                        for x in 0..radius {
+                            let col = if side { w - pad - 1 - x } else { pad + x };
+                            let c = pixels[row * w + col];
+                            if c & 255 > 0 && (c >> 24) < 255 {
+                                partial += 1;
+                            }
                         }
+                        assert!(partial >= 3, "DPI {dpi} partial {partial}");
                     }
-                    assert!(partial >= 3, "DPI {dpi} partial {partial}");
                 }
             }
         }
@@ -247,7 +287,7 @@ mod tests {
             let pad = scale(SPREAD, dpi) as usize;
             let w = pad * 6 + 1;
             let mut pixels = vec![0; w * w];
-            raster(&mut pixels, w, dpi);
+            raster(&mut pixels, w, dpi, Surface::Main);
             let at = |x: usize, y: usize| pixels[y * w + x] >> 24;
             let mid = w / 2;
             assert_eq!(at(0, mid), 0);

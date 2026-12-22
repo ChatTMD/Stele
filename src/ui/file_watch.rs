@@ -60,6 +60,16 @@ impl Watch {
             let tracked: HashMap<_, _> = files.iter().map(|(p, size)| (key(p), *size)).collect();
             let excluded: std::collections::HashSet<_> = exclude.iter().map(|p| key(p)).collect();
             let relevant = |path: &Path, action: u32| {
+                // A recycle move also generates a rename under the bin. Its
+                // size is refreshed separately, including when the bin is emptied.
+                if path
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(|p| p.iter().next())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("$Recycle.Bin"))
+                {
+                    return false;
+                }
                 let name = key(path);
                 if matches!(action, FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME) {
                     return tracked.contains_key(&name)
@@ -193,15 +203,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ignores_small_changes_and_detects_deletion() {
+    fn ignores_small_changes_and_recycle_destinations_but_detects_external_deletion() {
         let root = std::env::temp_dir().join(format!("stele-change-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let big = root.join("big.bin");
         let small = root.join("small.bin");
+        let bin = root.join("$Recycle.Bin");
+        fs::create_dir(&bin).unwrap();
         fs::write(&big, [1; 64]).unwrap();
         let watch = Watch::start(root.clone(), vec![], vec![(big.clone(), 64)], 32);
         std::thread::sleep(Duration::from_millis(100));
         fs::write(&small, [1; 4]).unwrap();
+        fs::write(bin.join("incoming.bin"), [1; 64]).unwrap();
+        fs::rename(bin.join("incoming.bin"), bin.join("recycled.bin")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let before = watch.dirty();
         fs::remove_file(&small).unwrap();
@@ -212,6 +226,8 @@ mod tests {
         }
         let changed = watch.dirty();
         drop(watch);
+        fs::remove_file(bin.join("recycled.bin")).unwrap();
+        fs::remove_dir(bin).unwrap();
         fs::remove_dir(root).unwrap();
         assert!(!before);
         assert!(

@@ -3,7 +3,7 @@ use super::*;
 const BUTTON_WIDTH: i32 = 42;
 const INSET: i32 = 6;
 pub(super) const DIAMETER: i32 = 24;
-const APP_ICON: i32 = 20;
+const APP_ICON: i32 = 32;
 
 pub(super) unsafe fn setup(hwnd: HWND) {
     disable_system_popup_border(hwnd);
@@ -23,14 +23,20 @@ pub(super) unsafe fn setup(hwnd: HWND) {
 }
 
 pub(super) unsafe fn round(hwnd: HWND) {
+    round_surface(hwnd, DIAMETER);
+}
+
+pub(super) unsafe fn round_surface(hwnd: HWND, diameter: i32) {
+    // The caller repaints after the child layout is complete. Repainting the
+    // region here would briefly expose the old controls on the new surface.
     if IsZoomed(hwnd) != 0 {
-        SetWindowRgn(hwnd, null_mut(), 1);
+        SetWindowRgn(hwnd, null_mut(), 0);
     } else {
         let mut b = RECT::default();
         if GetClientRect(hwnd, &mut b) == 0 {
             return;
         }
-        let radius = scale(DIAMETER, GetDpiForWindow(hwnd) as i32) / 2;
+        let radius = scale(diameter, GetDpiForWindow(hwnd) as i32) / 2;
         if b.right < 2 * radius || b.bottom < 2 * radius {
             return;
         }
@@ -41,7 +47,7 @@ pub(super) unsafe fn round(hwnd: HWND) {
         if region.is_null() || row.is_null() {
             DeleteObject(region);
             DeleteObject(row);
-            round_window(hwnd, DIAMETER);
+            round_window(hwnd, diameter);
             return;
         }
         for y in 0..radius {
@@ -52,7 +58,7 @@ pub(super) unsafe fn round(hwnd: HWND) {
             }
         }
         DeleteObject(row);
-        if SetWindowRgn(hwnd, region, 1) == 0 {
+        if SetWindowRgn(hwnd, region, 0) == 0 {
             DeleteObject(region);
         }
     }
@@ -135,10 +141,10 @@ pub(super) unsafe fn command(hwnd: HWND, id: usize) {
 pub(super) unsafe fn paint(hwnd: HWND, paint: &Paint, layout: Layout) {
     let icon = GetClassLongPtrW(hwnd, GCLP_HICON) as HICON;
     let size = paint.px(APP_ICON);
-    let height = paint.px(TITLE_HEIGHT);
+    let width = paint.px(layout.sidebar);
+    let height = paint.px(NAV_HEADER);
     let top = (height - size) / 2;
-    // Align the visible plinth, excluding the icon's transparent side padding.
-    let left = paint.px(GUTTER) - (size * 8 + 48) / 96;
+    let left = (width - size) / 2;
     DrawIconEx(
         paint.dc,
         left,
@@ -151,23 +157,50 @@ pub(super) unsafe fn paint(hwnd: HWND, paint: &Paint, layout: Layout) {
         DI_NORMAL,
     );
     if layout.label_opacity() > 0. {
-        // The plinth spans x=8..88 on the 96-unit canvas in scripts/icon.ps1.
-        // Count its transparent right inset as part of the gap, rounding ties down.
-        let gap = top - (size * 8 + 47) / 96;
-        let label = rect(
-            left + size + gap,
-            0,
-            paint.px(layout.sidebar) - left,
-            height,
+        // Keep the name and version on a common baseline below the logo.
+        let prev_align = SetTextAlign(paint.dc, TA_LEFT | TA_BASELINE);
+        let prev_mode = SetBkMode(paint.dc, TRANSPARENT as i32);
+        let prev_color = GetTextColor(paint.dc);
+        let mut metrics = TEXTMETRICW::default();
+        let runs = [("Stele", 14, 600, TEXT), (update::CURRENT, 12, 400, MUTED)].map(
+            |(text, point, weight, color)| {
+                let face = font(point, weight, paint.dpi);
+                let previous = SelectObject(paint.dc, face);
+                if metrics.tmHeight == 0 {
+                    GetTextMetricsW(paint.dc, &mut metrics);
+                }
+                let text = wide(text);
+                let mut extent = SIZE::default();
+                GetTextExtentPoint32W(paint.dc, text.as_ptr(), text.len() as i32 - 1, &mut extent);
+                SelectObject(paint.dc, previous);
+                (face, text, color, extent.cx)
+            },
         );
-        paint.text_in(
-            label,
-            "Stele",
-            14,
-            600,
-            blend(BG, TEXT, layout.label_opacity()),
-            DT_LEFT,
-        );
+        let gap = paint.px(6);
+        let mut x = (width - runs[0].3 - gap - runs[1].3) / 2;
+        let label = rect(0, height, width, height + paint.px(NAV_LABEL_HEIGHT));
+        let baseline =
+            height + (paint.px(NAV_LABEL_HEIGHT) - metrics.tmHeight) / 2 + metrics.tmAscent;
+        for (face, text, color, advance) in runs {
+            let previous = SelectObject(paint.dc, face);
+            SetTextColor(paint.dc, blend(BG, color, layout.label_opacity()));
+            ExtTextOutW(
+                paint.dc,
+                x,
+                baseline,
+                ETO_CLIPPED,
+                &label,
+                text.as_ptr(),
+                text.len() as u32 - 1,
+                null(),
+            );
+            x += advance + gap;
+            SelectObject(paint.dc, previous);
+            DeleteObject(face);
+        }
+        SetTextAlign(paint.dc, prev_align);
+        SetBkMode(paint.dc, prev_mode);
+        SetTextColor(paint.dc, prev_color);
     }
 }
 
@@ -216,18 +249,18 @@ mod tests {
         let (hwnd, _ui) = create_main_window().unwrap();
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
-            let bitmap = CreateBitmap(512, 100, 1, 32, null());
+            let bitmap = CreateBitmap(512, 160, 1, 32, null());
             let old = SelectObject(dc, bitmap);
             for dpi in [96, 120, 144, 168, 192] {
                 let p = Paint { dc, dpi };
-                let h = p.px(TITLE_HEIGHT);
+                let h = p.px(NAV_HEADER + NAV_LABEL_HEIGHT);
                 let bounds = rect(0, 0, p.px(SIDEBAR), h);
                 fill(dc, bounds, BG);
                 paint(hwnd, &p, Layout::new(WIDTH, HEIGHT, false));
-                let ink = |start, end| {
-                    let mut area = rect(end, h, 0, 0);
+                let ink = |start, end, top, bottom| {
+                    let mut area = rect(end, bottom, 0, 0);
                     for x in start..end {
-                        for y in 0..h {
+                        for y in top..bottom {
                             if GetPixel(dc, x, y) & 255 > 70 {
                                 area.left = area.left.min(x);
                                 area.right = area.right.max(x + 1);
@@ -238,26 +271,34 @@ mod tests {
                     }
                     area
                 };
-                let split = p.px(GUTTER + APP_ICON);
-                let icon = ink(0, split);
-                let text = ink(split, bounds.right);
-                assert!((icon.left - p.px(GUTTER)).abs() <= 1);
-                let margins = [icon.top, h - icon.bottom, text.left - icon.right];
-                assert!(margins.iter().all(|&v| v > 0));
+                let split = p.px(NAV_HEADER);
+                let icon = ink(0, bounds.right, 0, split);
+                let text = ink(0, bounds.right, split, h);
+                let title_font = font(14, 600, dpi);
+                let previous = SelectObject(dc, title_font);
+                let mut extent = SIZE::default();
+                GetTextExtentPoint32W(dc, wide("Stele").as_ptr(), 5, &mut extent);
+                SelectObject(dc, previous);
+                DeleteObject(title_font);
+                let gap = text.left + extent.cx + p.px(4);
+                let name = ink(0, gap, split, h);
+                let version = ink(gap, bounds.right, split, h);
+                assert!(version.right > version.left);
                 assert!(
-                    margins.iter().max().unwrap() - margins.iter().min().unwrap() <= 1,
-                    "DPI {dpi}, margins {margins:?}"
+                    (name.bottom - version.bottom).abs() <= 1,
+                    "DPI {dpi}, title {} version {}",
+                    name.bottom,
+                    version.bottom
                 );
-                assert!((text.top + text.bottom - h).abs() <= 2);
-                println!(
-                    "dpi {dpi}: left {} top {} bottom {} gap {} text top {} bottom {}",
-                    icon.left,
-                    icon.top,
-                    h - icon.bottom,
-                    text.left - icon.right,
-                    text.top,
-                    h - text.bottom
-                );
+                assert!((icon.left + icon.right - bounds.right).abs() <= 2);
+                assert!((icon.top + icon.bottom - split).abs() <= 2);
+                assert!((text.left + text.right - bounds.right).abs() <= 3);
+                assert!(text.top > icon.bottom && text.bottom < h);
+                fill(dc, bounds, BG);
+                paint(hwnd, &p, Layout::new(WIDTH, HEIGHT, true));
+                let folded = ink(0, bounds.right, 0, h);
+                assert!((folded.left + folded.right - p.px(RAIL)).abs() <= 2);
+                assert_eq!((folded.top, folded.bottom), (icon.top, icon.bottom));
             }
             SelectObject(dc, old);
             DeleteObject(bitmap);

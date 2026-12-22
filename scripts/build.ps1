@@ -1,11 +1,40 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Build', 'Run', 'Preview', 'Package', 'Test', 'ListSources')]
+    [ValidateSet('Build', 'Run', 'Preview', 'StopPreview', 'Package', 'Test', 'ListSources')]
     [string] $Action = 'Build'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$previewBin = Join-Path $root 'target\preview'
+$previewExe = Join-Path $previewBin 'stele.exe'
+
+# cppvsdbg can disconnect from a run-without-debugging session before the
+# window exits. Never touch manual launches, other checkouts, or release builds.
+function Stop-StelePreview {
+    $started = Get-Date
+    foreach ($process in @(Get-Process -Name stele -ErrorAction SilentlyContinue)) {
+        if ($process.Path -ne $previewExe -or $process.StartTime -gt $started) { continue }
+        $instance = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id)"
+        if ($instance.CommandLine -notmatch '\s"?--vscode-preview"?\s*$' -or $process.HasExited) { continue }
+        if (!$process.MainWindowHandle) {
+            [void]$process.WaitForInputIdle(2000)
+            $process.Refresh()
+        }
+        if (!$process.HasExited) {
+            [void]$process.CloseMainWindow()
+            if (!$process.WaitForExit(5000)) {
+                throw "Stele preview $($process.Id) is still open. Check for a confirmation dialog."
+            }
+        }
+    }
+}
+
+if ($Action -eq 'StopPreview') {
+    Stop-StelePreview
+    return
+}
+
 # Single source allowlist for GitHub and source distribution. Listing it is
 # read-only and does not compile, package, stage or upload anything.
 function Get-SteleSourceFiles {
@@ -113,8 +142,7 @@ try {
     $artifact = Join-Path $targetDir "$target\$buildProfile\stele.exe"
     if ($Action -in 'Preview', 'Run') {
         # Windows locks running images. Keep Cargo's output free for rebuilds.
-        $previewBin = Join-Path $root 'target\preview'
-        $previewExe = Join-Path $previewBin 'stele.exe'
+        if ($Action -eq 'Preview') { Stop-StelePreview }
         New-Item -ItemType Directory -Path $previewBin -Force | Out-Null
         # Patch a private copy before replacing the debugger's launch target.
         $staged = Join-Path $env:TEMP ("stele-" + [guid]::NewGuid() + ".exe")

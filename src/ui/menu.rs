@@ -190,10 +190,38 @@ pub(super) unsafe fn show(owner: HWND, point: POINT, items: &[Item]) -> Option<u
                 && GetFocus() != hwnd
                 && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0,
         ));
-        // A second right press must release the mouse before the next map/list release.
-        SendMessageW(hwnd, WM_RBUTTONDOWN, 0, pack_point(POINT { x: 12, y: 12 }));
+        let bin = matches!(items[0].glyph, Glyph::RecycleBin);
+        if bin {
+            assert_eq!(items[0].label, "打开回收站");
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[1].command, EMPTY_BIN);
+            assert!(items[1].enabled);
+            let clear = POINT {
+                x: scale(20, dpi),
+                y: scale(POPUP_OPTION_HEIGHT + 16, dpi),
+            };
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, pack_point(clear));
+            assert_eq!(state.hovered.get(), Some(1));
+            assert_eq!(items[1].label, "清空回收站");
+            assert!(matches!(items[1].glyph, Glyph::EmptyRecycleBin));
+            assert_eq!(items[1].color, DANGER);
+        }
+        let open_bin = bin && std::env::var_os("STELE_TEST_OPEN_BIN").is_some();
+        if open_bin {
+            let pos = pack_point(POINT {
+                x: scale(20, dpi),
+                y: scale(20, dpi),
+            });
+            SendMessageW(hwnd, WM_MOUSEMOVE, 0, pos);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, pos);
+            assert_eq!(state.result.get(), Some(OPEN_FOLDER));
+        } else {
+            // A second right press must release the mouse before the next map/list release.
+            SendMessageW(hwnd, WM_RBUTTONDOWN, 0, pack_point(POINT { x: 12, y: 12 }));
+            assert!(state.result.get().is_none());
+        }
         assert_ne!(GetCapture(), hwnd);
-        assert!(!state.open.get() && state.result.get().is_none());
+        assert!(!state.open.get());
     }
     let mut message = MSG::default();
     while state.open.get() {

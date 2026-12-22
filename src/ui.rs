@@ -23,7 +23,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
@@ -39,19 +41,25 @@ use crate::uninstall::{self, Snapshot};
 use crate::update;
 use crate::visuals::{self, Glyph, GraphicsLibrary, Portrait};
 
-const SIDEBAR: i32 = 188;
+const SIDEBAR: i32 = 112;
 const GUTTER: i32 = 16;
-const RAIL: i32 = 2 * GUTTER + NAV_ROW;
-const NAV_INSET: i32 = GUTTER;
-const NAV_ICON_X: i32 = (RAIL - 20) / 2 - NAV_INSET;
-const NAV_LABEL_X: i32 = NAV_ICON_X + 30;
+const COMPACT_NAV_ROW: i32 = 44;
+const RAIL: i32 = 2 * GUTTER + COMPACT_NAV_ROW;
+const NAV_ICON_SIZE: i32 = 24;
+const NAV_TOGGLE_ICON: i32 = 20;
+const NAV_GAP: i32 = 4;
+const NAV_LABEL_HEIGHT: i32 = 20;
+const NAV_HEADER: i32 = 44;
+const NAV_TOGGLE: i32 = 40;
+const NAV_FOOTER: i32 = 44;
 const BODY_WIDTH: i32 = 712;
-const WIDTH: i32 = 956;
+const WIDTH: i32 = 1140;
 const TITLE_HEIGHT: i32 = 36;
-const HEIGHT: i32 = 608 + TITLE_HEIGHT;
+const HEIGHT: i32 = 752;
 const MIN_WIDTH: i32 = 780;
 const MIN_HEIGHT: i32 = 396 + TITLE_HEIGHT;
-const NAV_ROW: i32 = 44;
+const NAV_ROW: i32 = 68;
+const NAV_SLIDE_DURATION: Duration = Duration::from_millis(210);
 const NAV_DURATION: Duration = Duration::from_millis(130);
 const SIDEBAR_DURATION: Duration = Duration::from_millis(240);
 const PAGE_PAD: i32 = GUTTER;
@@ -75,6 +83,7 @@ const DATE_Y: i32 = DURATION_Y + 60;
 const ACTION_Y: i32 = DATE_Y + CONTROL_HEIGHT + 36;
 const UNIT_WIDTH: i32 = 78;
 const DAYS_WIDTH: i32 = 76;
+const DAYS_INSET: i32 = 10;
 const ACCOUNT_HEIGHT: i32 = 88;
 const PROFILE_LIST_Y: i32 = CARD_TOP + ACCOUNT_HEIGHT + 68;
 const PROFILE_LIST_PADDING: i32 = LIST_PAD;
@@ -86,7 +95,8 @@ const NO_BROWSER_ACCOUNT: &str = "未检测到浏览器登录账户";
 const UNINSTALL_TABLE_Y: i32 = TABLE_TOP + 38;
 const PROGRAM_ROW_HEIGHT: i32 = 36;
 const LIST_PAD: i32 = 6;
-const DETAILS_HEIGHT: i32 = 78;
+const DETAIL_LINE: i32 = 22;
+const DETAILS_HEIGHT: i32 = 2 * DETAIL_LINE + 10;
 const STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const UNINSTALL: usize = 0;
 const SETTINGS: usize = 1;
@@ -113,7 +123,7 @@ const LIST_MODE: usize = 21;
 const DISK_MODE: usize = 22;
 const DRIVE_SELECT: usize = 23;
 const DISK_MAP: usize = 24;
-const ALL_MODE: usize = 25;
+const FILE_LIST: usize = 25;
 const STARTUP: usize = 26;
 const START_LIST: usize = 27;
 const START_SCROLL: usize = 28;
@@ -125,14 +135,16 @@ const START_CLEAN: usize = 33;
 const FILE_SEARCH: usize = 34;
 const APPS_MODE: usize = 35;
 const FILE_STOP: usize = 36;
-const FILE_ANALYZE: usize = 37;
+const FILE_SCROLL: usize = 37;
 const FILES_MODE: usize = 38;
+const ALL_MODE: usize = 39;
 const SCOPES: [usize; 3] = [ALL_MODE, APPS_MODE, FILES_MODE];
 const OPEN_FOLDER: usize = 100;
 const DELETE_FOLDER: usize = 101;
+const EMPTY_BIN: usize = 102;
 const DELETE_FILE: usize = 103;
 const OPEN_FILE: usize = 104;
-const CONTROL_COUNT: usize = FILES_MODE + 1;
+const CONTROL_COUNT: usize = ALL_MODE + 1;
 const UPDATE_UNITS: [&str; 3] = ["天", "月", "年"];
 const NAV_TABS: [usize; 4] = [UNINSTALL, STARTUP, SETTINGS, PRIVACY_TAB];
 const DISCLOSURES: [usize; 2] = [TOOL_TREE, UPDATES_GROUP];
@@ -224,19 +236,41 @@ impl Layout {
     fn footer(self) -> i32 {
         self.bottom() - CONTROL_HEIGHT
     }
+    fn detail_top(self) -> i32 {
+        self.footer() - DETAILS_HEIGHT + 4
+    }
     fn unit_x(self) -> i32 {
         self.right() - PAD - UNIT_WIDTH
     }
     fn days_x(self) -> i32 {
         self.unit_x() - 10 - DAYS_WIDTH
     }
+    fn label_height(self) -> i32 {
+        (NAV_LABEL_HEIGHT as f32 * self.openness()).round() as i32
+    }
+
     fn nav(self, index: i32) -> (i32, i32, i32, i32) {
-        let inset = NAV_INSET;
+        // Reserve the title line even when hidden, and center on the current rail.
+        let header = NAV_HEADER + NAV_LABEL_HEIGHT;
+        if index == 0 {
+            return (
+                (self.sidebar - NAV_TOGGLE) / 2,
+                header,
+                NAV_TOGGLE,
+                NAV_TOGGLE,
+            );
+        }
+        let top = header + NAV_TOGGLE + NAV_GAP;
+        let available = self.bottom() - NAV_FOOTER - 8 - top;
+        let expanded = (available / NAV_TABS.len() as i32).min(NAV_ROW);
+        let row = COMPACT_NAV_ROW
+            + ((expanded - COMPACT_NAV_ROW) as f32 * self.openness()).round() as i32;
+        let width = (self.sidebar - 2 * GUTTER).min(NAV_ROW);
         (
-            inset,
-            PAGE_TOP - (NAV_ROW - CONTROL_HEIGHT) / 2 + index * NAV_ROW,
-            self.sidebar - 2 * inset,
-            NAV_ROW,
+            (self.sidebar - width) / 2,
+            top + (index - 1) * row,
+            width,
+            row,
         )
     }
 }
@@ -275,7 +309,7 @@ struct Ui {
     search: motion::Transition,
     search_hot: Cell<bool>,
     files: files::Analysis,
-    lists: [scroll::View; 3],
+    lists: [scroll::View; 4],
     startup: startup::Page,
     disk: disk::View,
     programs: RefCell<Vec<uninstall::App>>,
@@ -283,6 +317,7 @@ struct Ui {
     portable: RefCell<uninstall::portable::Catalog>,
     portable_job: RefCell<Option<Receiver<uninstall::portable::Catalog>>>,
     metadata_pending: Cell<bool>,
+    icon_job: RefCell<Option<Receiver<(uninstall::Id, uninstall::IconHandle)>>>,
     program_icons: RefCell<HashMap<uninstall::Id, Option<uninstall::AppIcon>>>,
     visible_programs: RefCell<Vec<usize>>,
     cleared: Cell<bool>,
@@ -294,7 +329,9 @@ struct Ui {
     pause_edited: Cell<bool>,
     force_job: RefCell<Option<system::Handle>>,
     work: RefCell<Option<Receiver<Work>>>,
+    removal_status: Cell<Option<&'static str>>,
     pending_alerts: RefCell<VecDeque<String>>,
+    _com: system::ShellApartment,
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +353,9 @@ enum Work {
     Tracking(Snapshot, PathBuf),
     Traced(Vec<uninstall::App>, std::io::Result<usize>),
     Forced(Vec<uninstall::App>, std::io::Result<()>),
-    RemovedPath(PathBuf, std::io::Result<()>),
+    Blocked(uninstall::Removal, uninstall::Blockers),
+    RemovedPath(PathBuf, std::io::Result<Vec<disk::Drive>>),
+    EmptiedBin(Vec<disk::Drive>, Result<(), String>),
     AccountAction(Result<String, String>),
 }
 
@@ -341,6 +380,7 @@ fn message_box(parent: HWND, message: &str, style: u32) -> i32 {
 fn create_main_window() -> Result<(HWND, Box<Ui>), u32> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let com = system::shell_apartment()?;
         let instance = GetModuleHandleW(null());
         let class = wide("Stele.MainWindow");
         let icon = LoadIconW(instance, 101usize as *const u16);
@@ -373,6 +413,7 @@ fn create_main_window() -> Result<(HWND, Box<Ui>), u32> {
             portable: RefCell::default(),
             portable_job: RefCell::new(None),
             metadata_pending: Cell::new(false),
+            icon_job: RefCell::new(None),
             program_icons: RefCell::new(HashMap::new()),
             visible_programs: RefCell::new(Vec::new()),
             cleared: Cell::new(false),
@@ -384,7 +425,9 @@ fn create_main_window() -> Result<(HWND, Box<Ui>), u32> {
             pause_edited: Cell::new(false),
             force_job: RefCell::new(None),
             work: RefCell::new(None),
+            removal_status: Cell::new(None),
             pending_alerts: RefCell::new(VecDeque::new()),
+            _com: com,
         });
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -401,7 +444,7 @@ fn create_main_window() -> Result<(HWND, Box<Ui>), u32> {
         if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(GetLastError());
         }
-        let bounds = outer_rect(state.dpi.get(), WIDTH, HEIGHT);
+        let bounds = initial_bounds(state.dpi.get());
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -456,6 +499,24 @@ fn outer_rect(dpi: i32, width: i32, height: i32) -> RECT {
     rect(0, 0, scale(width, dpi), scale(height, dpi))
 }
 
+fn initial_bounds(dpi: i32) -> RECT {
+    let mut bounds = outer_rect(dpi, WIDTH, HEIGHT);
+    let mut work = RECT::default();
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) } != 0
+    {
+        let margin = scale(2 * GUTTER, dpi);
+        bounds.right = bounds
+            .right
+            .min(work.right - work.left - margin)
+            .max(scale(MIN_WIDTH, dpi));
+        bounds.bottom = bounds
+            .bottom
+            .min(work.bottom - work.top - margin)
+            .max(scale(MIN_HEIGHT, dpi));
+    }
+    bounds
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = &*(l as *const CREATESTRUCTW);
@@ -467,6 +528,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         return DefWindowProcW(hwnd, message, w, l);
     };
     match message {
+        WM_NCCALCSIZE if w != 0 => WVR_REDRAW as isize,
         WM_NCCALCSIZE => 0,
         WM_NCPAINT => 0,
         WM_NCACTIVATE => 1,
@@ -488,9 +550,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             ui.shadow.sync(hwnd, ui.dpi.get());
             result
         }
+        WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+            ui.disk.reset_stock_icons();
+            RedrawWindow(
+                hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN,
+            );
+            DefWindowProcW(hwnd, message, w, l)
+        }
         WM_DPICHANGED => {
+            ui.disk.reset_stock_icons();
             ui.dpi.set((w & 0xffff) as i32);
+            ui.icon_job.take();
             ui.program_icons.borrow_mut().clear();
+            ui.disk.invalidate_map(ui.control(DISK_MAP));
             ui.startup.icons.borrow_mut().clear();
             let suggested = &*(l as *const RECT);
             SetWindowPos(
@@ -514,10 +589,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             frame::maximize_bounds(hwnd, info);
             0
         }
+        WM_SIZING | WM_EXITSIZEMOVE => {
+            // Composite the native children as one frame only during a live resize.
+            // Leave normal scrolling and animations on their own small buffers.
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let composite = WS_EX_COMPOSITED as isize;
+            if message == WM_SIZING && style & composite == 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | composite);
+            } else if message == WM_EXITSIZEMOVE && style & composite != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !composite);
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+            DefWindowProcW(hwnd, message, w, l)
+        }
         WM_SIZE if w != SIZE_MINIMIZED as usize && !ui.input_font.get().is_null() => {
             popup_motion::cancel_page(hwnd);
             frame::round(hwnd);
             ui.arrange_controls(hwnd);
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_COMPOSITED as isize != 0 {
+                RedrawWindow(
+                    hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE,
+                );
+            }
             0
         }
         WM_MOVE | WM_ENTERSIZEMOVE | WM_SIZE => {
@@ -557,7 +658,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     | DISK_MAP
                     | STANDARD
                     | FORCE
-                    | FILE_ANALYZE
+                    | FILE_LIST
+                    | FILE_SCROLL
                     | START_LIST
                     | START_SCROLL
                     | START_TOGGLE
@@ -587,7 +689,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_DRAWITEM if l != 0 && (1..=CONTROL_COUNT).contains(&w) => {
             let item = &*(l as *const DRAWITEMSTRUCT);
-            if item.CtlType == ODT_BUTTON || item.CtlType == ODT_LISTBOX {
+            // The closed combo is painted as one capsule by combo_proc. Blitting
+            // an empty selection buffer here flashes a black box on focus changes.
+            if item.CtlType == ODT_BUTTON
+                || item.CtlType == ODT_LISTBOX
+                || (item.CtlType == ODT_COMBOBOX && item.itemState & ODS_COMBOBOXEDIT != 0)
+            {
                 InvalidateRect(item.hwndItem, null(), 0);
             } else {
                 paint_buffered_rect(item.hDC, item.rcItem, |dc, bounds| {
@@ -616,12 +723,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             1
         }
         WM_CTLCOLORLISTBOX
-            if [PROGRAMS, PROFILES, START_LIST]
+            if [PROGRAMS, FILE_LIST, PROFILES, START_LIST]
                 .iter()
                 .any(|&id| l as HWND == ui.control(id)) =>
         {
             SetBkColor(w as HDC, PANEL);
             ui.list_brush as isize
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
+            if [UPDATE_UNIT, DRIVE_SELECT]
+                .iter()
+                .any(|&id| l as HWND == ui.control(id)) =>
+        {
+            // The native combo also clears just the selection before WM_DRAWITEM.
+            GetStockObject(NULL_BRUSH) as isize
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
             if [DAYS, QUERY, START_QUERY, FILE_SEARCH]
@@ -674,13 +789,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_CONTEXTMENU
-            if w as HWND == ui.control(PROGRAMS) || w as HWND == ui.control(START_LIST) =>
+            if [PROGRAMS, FILE_LIST, START_LIST]
+                .iter()
+                .any(|&id| ui.control(id) == w as HWND) =>
         {
-            let id = if w as HWND == ui.control(START_LIST) {
-                START_LIST
-            } else {
-                PROGRAMS
-            };
+            let id = (GetDlgCtrlID(w as HWND) - 1) as usize;
             ui.list_menu(hwnd, id, l);
             0
         }
@@ -883,7 +996,7 @@ impl Ui {
         let mut controls = [null_mut(); CONTROL_COUNT];
         // Creation order is also the keyboard traversal order.
         for (index, kind, label) in [
-            (TOOL_TREE, "BUTTON", "系统工具"),
+            (TOOL_TREE, "BUTTON", "切换侧边栏"),
             (UNINSTALL, "BUTTON", "软件卸载"),
             (STARTUP, "BUTTON", "自启动项"),
             (SETTINGS, "BUTTON", "系统设置"),
@@ -897,13 +1010,14 @@ impl Ui {
             (DRIVE_SELECT, "COMBOBOX", ""),
             (LIST_MODE, "BUTTON", "列表"),
             (DISK_MODE, "BUTTON", "详情"),
-            (ALL_MODE, "BUTTON", "全盘"),
+            (FILE_LIST, "LISTBOX", ""),
             (DISK_MAP, "STATIC", ""),
             (FILE_SEARCH, "EDIT", ""),
+            (ALL_MODE, "BUTTON", "全盘"),
             (APPS_MODE, "BUTTON", "软件"),
             (FILES_MODE, "BUTTON", "文件"),
             (FILE_STOP, "BUTTON", "停止分析"),
-            (FILE_ANALYZE, "BUTTON", "大文件夹"),
+            (FILE_SCROLL, "STATIC", ""),
             (PROGRAMS, "LISTBOX", ""),
             (PROGRAM_SCROLL, "STATIC", ""),
             (STANDARD, "BUTTON", "常规卸载"),
@@ -994,6 +1108,7 @@ impl Ui {
         for (list, scroll) in [
             (PROFILES, PROFILE_SCROLL),
             (PROGRAMS, PROGRAM_SCROLL),
+            (FILE_LIST, FILE_SCROLL),
             (START_LIST, START_SCROLL),
         ] {
             if SetWindowSubclass(
@@ -1032,6 +1147,7 @@ impl Ui {
             for (id, height) in [
                 (PROFILES, PROFILE_ROW_HEIGHT),
                 (PROGRAMS, PROGRAM_ROW_HEIGHT),
+                (FILE_LIST, PROGRAM_ROW_HEIGHT),
                 (START_LIST, PROGRAM_ROW_HEIGHT),
             ] {
                 SendMessageW(
@@ -1116,6 +1232,13 @@ impl Ui {
             left + LIST_PAD
         };
         let list_right = right - 18;
+        let list_bounds = (
+            list_left,
+            UNINSTALL_TABLE_Y + LIST_PAD,
+            list_right - list_left,
+            list_height,
+        );
+        let list_scroll = (list_right, UNINSTALL_TABLE_Y + LIST_PAD, 16, list_height);
         let scope_edge = |i: i32| {
             let start = layout.legend_left();
             start + (list_right - start) * i / SCOPES.len() as i32
@@ -1137,7 +1260,12 @@ impl Ui {
         let bounds: [_; CONTROL_COUNT] = [
             layout.nav(1),
             layout.nav(3),
-            (layout.days_x() + 6, DURATION_Y, DAYS_WIDTH - 12, h),
+            (
+                layout.days_x() + DAYS_INSET,
+                DURATION_Y,
+                DAYS_WIDTH - 2 * DAYS_INSET,
+                h,
+            ),
             (
                 end - UPDATE_WIDTH - BUTTON_SPACING - ACTION_WIDTH,
                 ACTION_Y,
@@ -1159,12 +1287,7 @@ impl Ui {
                 profile_bottom - profile_top,
             ),
             search,
-            (
-                list_left,
-                UNINSTALL_TABLE_Y + LIST_PAD,
-                list_right - list_left,
-                list_height,
-            ),
+            list_bounds,
             (right - FOOTER_BUTTONS, footer, ACTION_WIDTH, h),
             (
                 right - TRACK_WIDTH - BUTTON_SPACING - ACTION_WIDTH,
@@ -1179,7 +1302,7 @@ impl Ui {
                 profile_scroll,
                 profile_bottom - profile_top,
             ),
-            (list_right, UNINSTALL_TABLE_Y + LIST_PAD, 16, list_height),
+            list_scroll,
             layout.nav(4),
             layout.nav(0),
             (left + 8, CARD_TOP + 8, inner_width - 16, GROUP_HEIGHT - 16),
@@ -1197,10 +1320,10 @@ impl Ui {
             (
                 layout.map_left(),
                 UNINSTALL_TABLE_Y + LIST_PAD,
-                layout.map_right(self.files.active.get()) - layout.map_left(),
+                layout.map_right() - layout.map_left(),
                 list_height - LIST_PAD,
             ),
-            scope(0),
+            list_bounds,
             layout.nav(2),
             (
                 left + LIST_PAD,
@@ -1237,20 +1360,9 @@ impl Ui {
             search,
             scope(1),
             (right - ACTION_WIDTH, footer, ACTION_WIDTH, h),
-            (
-                right
-                    - if self.files.active.get() {
-                        ACTION_WIDTH
-                    } else {
-                        TRACK_WIDTH
-                    }
-                    - BUTTON_SPACING
-                    - ACTION_WIDTH,
-                footer,
-                ACTION_WIDTH,
-                h,
-            ),
+            list_scroll,
             scope(2),
+            scope(0),
         ];
         unsafe {
             let dc = GetDC(hwnd);
@@ -1315,7 +1427,6 @@ impl Ui {
             PauseState::Paused { .. } | PauseState::WindowsPaused { .. }
         );
         let files = self.files.active.get();
-        let other = self.other_selected();
         let mut changes = Vec::new();
         unsafe {
             for (id, control) in self.controls.get().into_iter().enumerate() {
@@ -1328,9 +1439,8 @@ impl Ui {
                 let hidden = folded && matches!(id, DAYS | RESUME_UPDATES | PAUSE | UPDATE_UNIT);
                 let visible = !hidden
                     && match id {
-                        FILE_SEARCH | FILE_STOP => files,
-                        FILE_ANALYZE => files || other,
-                        STANDARD | FORCE => !files && !other,
+                        FILE_SEARCH | FILE_STOP | FILE_LIST | FILE_SCROLL => files,
+                        STANDARD | FORCE => !files,
                         PROGRAMS | PROGRAM_SCROLL | QUERY | TRACK => !files,
                         _ => true,
                     }
@@ -1396,7 +1506,9 @@ impl Ui {
             for item in items {
                 SendMessageW(list, LB_ADDSTRING, 0, wide(item).as_ptr() as isize);
             }
-            if !items.is_empty() && !(id == PROGRAMS && self.cleared.get() && selected.is_none()) {
+            if !items.is_empty()
+                && !(matches!(id, PROGRAMS | FILE_LIST) && self.cleared.get() && selected.is_none())
+            {
                 SendMessageW(list, LB_SETCURSEL, selected.unwrap_or(0), 0);
                 if selected.is_some() {
                     SendMessageW(list, scroll::SEEK, 0, top);
@@ -1422,9 +1534,8 @@ impl Ui {
         let id = match self.page.get() {
             UNINSTALL => {
                 self.cleared.set(true);
-                self.files.selected.set(None);
                 self.disk.hot.set(None);
-                PROGRAMS
+                self.disk_list()
             }
             STARTUP => START_LIST,
             PRIVACY_TAB => PROFILES,
@@ -1441,6 +1552,8 @@ impl Ui {
                 if self.disk.active.get() {
                     self.show_page_controls(hwnd);
                 }
+            } else if id == FILE_LIST {
+                InvalidateRect(self.control(DISK_MAP), null(), 0);
             } else if id == START_LIST {
                 self.sync_startup();
             }
@@ -1449,6 +1562,15 @@ impl Ui {
     }
 
     fn selected_program(&self) -> Option<uninstall::App> {
+        if self.files.active.get() {
+            return self
+                .files
+                .tiles
+                .borrow()
+                .get(self.selected(FILE_LIST)?)?
+                .program(&self.programs.borrow())
+                .cloned();
+        }
         let index = *self
             .visible_programs
             .borrow()
@@ -1518,6 +1640,13 @@ impl Ui {
             self.startup_menu(hwnd, point);
             return;
         }
+        if id == FILE_LIST {
+            self.command(hwnd, id, LBN_SELCHANGE);
+            if let Some(index) = self.selected(id) {
+                self.file_menu(hwnd, point, index);
+            }
+            return;
+        }
         self.program_menu(hwnd, point);
     }
 
@@ -1533,7 +1662,12 @@ impl Ui {
 
     fn open_folder(&self, hwnd: HWND, path: &std::path::Path) {
         if let Err(error) = system::open_folder(hwnd, path) {
-            self.alert(hwnd, format!("无法打开文件夹（{error}）"));
+            let name = if system::is_recycle_bin(path) {
+                "回收站"
+            } else {
+                "文件夹"
+            };
+            self.alert(hwnd, format!("无法打开{name}（{error}）"));
         }
     }
 
@@ -1553,6 +1687,33 @@ impl Ui {
     ) {
         use uninstall::RemovalKind::{Directory, File, Folder};
         let busy = || self.work.borrow().is_some() || self.force_job.borrow().is_some();
+        if kind == Directory && system::is_recycle_bin(source) {
+            let drive = self.current_drive().filter(|d| d.bin_path() == source);
+            let options = [
+                menu::Item {
+                    glyph: Glyph::RecycleBin,
+                    label: "打开回收站",
+                    ..Self::folder_item(true)
+                },
+                menu::Item {
+                    command: EMPTY_BIN,
+                    glyph: Glyph::EmptyRecycleBin,
+                    label: "清空回收站",
+                    enabled: !busy() && drive.is_some_and(|d| d.recycled.unwrap_or(0) > 0),
+                    color: DANGER,
+                },
+            ];
+            match menu::show(hwnd, point, &options) {
+                Some(OPEN_FOLDER) => self.open_folder(hwnd, source),
+                Some(EMPTY_BIN) if !busy() => {
+                    if let Some(drive) = drive {
+                        self.confirm_empty_bin(hwnd, drive);
+                    }
+                }
+                _ => (),
+            }
+            return;
+        }
         let loose = kind == Directory && files::loose_files(source);
         let plan = if is_system || loose || busy() {
             None
@@ -1611,15 +1772,15 @@ impl Ui {
         };
         let prompt = match kind {
             Directory => format!(
-                "删除整个文件夹及其所有内容？\n\n{}\n\n图中仅统计部分空间。未显示的文件和子文件夹也会一起删除。Windows 会优先使用回收站。",
+                "删除整个文件夹及其所有内容？\n\n{}\n\n图中仅统计部分空间。未显示的文件和子文件夹也会一起删除。确认后将移到回收站。",
                 plan.path().display()
             ),
             File => format!(
-                "仅删除此文件？\n\n{}\n\n将保留所在文件夹和其他文件。Windows 会优先使用回收站。",
+                "仅删除此文件？\n\n{}\n\n将保留所在文件夹和其他文件。确认后将移到回收站。",
                 plan.path().display()
             ),
             Folder => format!(
-                "删除整个文件夹及其所有内容？\n\n{}\n\n所选文件为 {}。同一文件夹中的其他文件和子文件夹也会一起移除。Windows 会优先使用回收站。",
+                "删除整个文件夹及其所有内容？\n\n{}\n\n所选文件为 {}。同一文件夹中的其他文件和子文件夹也会一起移除。确认后将移到回收站。",
                 plan.path().display(),
                 source.file_name().unwrap_or_default().to_string_lossy()
             ),
@@ -1628,22 +1789,49 @@ impl Ui {
             && message_box(hwnd, &prompt, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES
             && !busy()
         {
-            let owner = hwnd as usize;
-            self.start_work(move || {
-                Work::RemovedPath(plan.path().to_owned(), plan.run(owner as HWND))
-            });
+            self.remove_path(hwnd, plan, None);
         }
     }
 
+    fn remove_path(
+        &self,
+        hwnd: HWND,
+        plan: uninstall::Removal,
+        approved: Option<uninstall::Blockers>,
+    ) {
+        let owner = hwnd as usize;
+        self.removal_status.set(Some(if approved.is_some() {
+            "正在解除占用并回收…"
+        } else {
+            "正在检查占用并回收…"
+        }));
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        self.start_work(move || match plan.run(owner as HWND, approved.as_ref()) {
+            Ok(Some(owners)) => Work::Blocked(plan, owners),
+            result => Work::RemovedPath(plan.path().to_owned(), result.map(|_| disk::drives())),
+        });
+    }
+
     unsafe fn file_menu(&self, hwnd: HWND, point: POINT, index: usize) {
+        if self
+            .files
+            .tiles
+            .borrow()
+            .get(index)
+            .is_some_and(|tile| tile.app.is_some())
+        {
+            self.program_menu(hwnd, point);
+            return;
+        }
         let item = self
             .files
             .tiles
             .borrow()
             .get(index)
-            .map(|file| (file.path.clone(), file.system));
-        if let Some((path, system)) = item {
-            let kind = if self.files.folders.get() {
+            .filter(|file| file.capacity.is_none())
+            .map(|file| (file.path.clone(), file.system, file.folder));
+        if let Some((path, system, folder)) = item {
+            let kind = if folder {
                 uninstall::RemovalKind::Directory
             } else {
                 uninstall::RemovalKind::File
@@ -1656,20 +1844,8 @@ impl Ui {
         let Some(d) = self.current_drive() else {
             return;
         };
-        let mut options = vec![Self::folder_item(true)];
-        if !self.files.active.get() && self.other_selected() {
-            options.push(menu::Item {
-                command: FILE_ANALYZE,
-                glyph: Glyph::Folder,
-                label: "大文件夹",
-                enabled: true,
-                color: TEXT,
-            });
-        }
-        match menu::show(hwnd, point, &options) {
-            Some(OPEN_FOLDER) => self.open_folder(hwnd, &PathBuf::from(format!("{}:\\", d.letter))),
-            Some(FILE_ANALYZE) => self.open_breakdown(hwnd, true),
-            _ => {}
+        if menu::show(hwnd, point, &[Self::folder_item(true)]) == Some(OPEN_FOLDER) {
+            self.open_folder(hwnd, &PathBuf::from(format!("{}:\\", d.letter)));
         }
     }
 
@@ -1700,7 +1876,7 @@ impl Ui {
             .and_then(|d| app.directories_on(d.letter).next())
             .or(app.folder.as_ref())
             .map(|p| p.as_path())
-            .or_else(|| app.location.is_absolute().then_some(app.location.as_path()));
+            .or_else(|| app.install_location());
         let mut options = vec![
             Self::folder_item(folder.is_some()),
             menu::Item {
@@ -1743,13 +1919,10 @@ impl Ui {
                     disk::bytes(app.bytes_on(None).unwrap_or(0))
                 )];
                 if let Some(dir) = &app.folder {
-                    lines.push(format!(
-                        "{}   /   {}",
-                        app.size_bytes
-                            .map(disk::bytes)
-                            .unwrap_or_else(|| "—".into()),
-                        dir.display()
-                    ));
+                    lines.push(match app.size_bytes {
+                        Some(size) => format!("{}   /   {}", disk::bytes(size), dir.display()),
+                        None => dir.display().to_string(),
+                    });
                 }
                 for d in &app.data_dirs {
                     lines.push(format!(
@@ -1775,9 +1948,6 @@ impl Ui {
         }
         unsafe {
             popup_motion::fade_page(hwnd, self.bounds.get(), PAGE_TOP - 10);
-        }
-        if self.files.active.get() {
-            self.close_analysis(hwnd);
         }
         self.page.set(page);
         if page == UNINSTALL && self.disk.active.get() {
@@ -1862,11 +2032,13 @@ impl Ui {
         let apps = self.programs.borrow().clone();
         let (sender, receiver) = mpsc::channel();
         self.portable_job.replace(Some(receiver));
+        let previous = self.portable.borrow().sizes.clone();
         let target = hwnd as usize;
         std::thread::spawn(move || {
             let registered = uninstall::portable::registered_paths(&apps);
             let mut catalog = uninstall::portable::discover(drives, registered);
-            uninstall::storage::populate(&apps, &mut catalog);
+            uninstall::storage::populate(&apps, &mut catalog, &previous);
+            drop(previous);
             drop(apps);
             catalog.publish(|catalog| {
                 if sender.send(catalog).is_ok() {
@@ -1910,6 +2082,7 @@ impl Ui {
         }
         drop(apps);
         if !unchanged || changed {
+            self.files.metadata_changed();
             self.filter_programs(hwnd, previous);
         }
         catalog.apps.clear();
@@ -1937,6 +2110,10 @@ impl Ui {
                 if self.page.get() == UNINSTALL && !self.disk.active.get() {
                     self.replace_programs(hwnd, apps);
                     self.metadata_pending.set(true);
+                    self.prefetch_icons();
+                    unsafe {
+                        popup_motion::prepare_page(hwnd);
+                    }
                 }
             }
             Some(Ok(result)) => {
@@ -2009,8 +2186,11 @@ impl Ui {
         };
         let sidebar = NAV_TABS.len();
         let resizing = motion.from[sidebar] != motion.to[sidebar];
+        let switching = motion.from[..sidebar] != motion.to[..sidebar];
         let duration = if resizing {
             SIDEBAR_DURATION
+        } else if switching {
+            NAV_SLIDE_DURATION
         } else {
             NAV_DURATION
         };
@@ -2030,7 +2210,8 @@ impl Ui {
             return;
         }
         for (i, id) in NAV_TABS.into_iter().chain(DISCLOSURES).enumerate() {
-            if motion.from[i] == motion.to[i] {
+            // A long slide crosses buttons that are neither source nor target.
+            if !(switching && i < sidebar) && motion.from[i] == motion.to[i] {
                 continue;
             }
             unsafe {
@@ -2141,7 +2322,10 @@ impl Ui {
 
     fn enable(&self, id: usize, enabled: bool) {
         unsafe {
-            EnableWindow(self.control(id), i32::from(enabled));
+            let control = self.control(id);
+            if (IsWindowEnabled(control) != 0) != enabled {
+                EnableWindow(control, i32::from(enabled));
+            }
         }
     }
 
@@ -2189,15 +2373,62 @@ impl Ui {
         );
     }
 
+    // Overlap local icon extraction with the initial metadata scan. Bound the
+    // queue on machines with large registries and never wait for it on a click.
+    fn prefetch_icons(&self) {
+        let mut apps = self.programs.borrow().clone();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+        apps.truncate(96);
+        if apps.is_empty() {
+            return;
+        }
+        let size = scale(19, self.dpi.get());
+        let (tx, rx) = mpsc::channel();
+        self.icon_job.replace(Some(rx));
+        std::thread::spawn(move || {
+            let Ok(_com) = system::shell_apartment() else {
+                return;
+            };
+            for app in apps {
+                if let Some(icon) = app.load_icon(size)
+                    && tx.send((app.id, icon)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn collect_icons(&self) {
+        let mut job = self.icon_job.borrow_mut();
+        if let Some(rx) = job.as_ref() {
+            let mut icons = self.program_icons.borrow_mut();
+            loop {
+                match rx.try_recv() {
+                    Ok((id, icon)) => {
+                        icons.entry(id).or_insert_with(|| Some(icon.into()));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *job = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     fn replace_programs(&self, hwnd: HWND, programs: Vec<uninstall::App>) {
         // A registry replacement invalidates the exclusions used by a pending scan.
         self.portable_job.take();
         self.portable.take();
         let previous = self.selected_program().map(|app| app.id);
         if !self.metadata_pending.replace(false) {
+            self.icon_job.take();
             self.program_icons.borrow_mut().clear();
             self.disk.backgrounds.borrow_mut().clear();
         }
+        self.files.metadata_changed();
         *self.programs.borrow_mut() = programs;
         self.filter_programs(hwnd, previous);
     }
@@ -2231,17 +2462,16 @@ impl Ui {
             visible.sort_by_key(|&i| std::cmp::Reverse(programs[i].bytes_on(disk)));
             self.disk.hot.set(None);
             self.disk.areas.borrow_mut().clear();
-            if visible.is_empty() {
-                self.disk.reset_zoom();
-            }
-            self.enable(APPS_MODE, !visible.is_empty());
+            self.disk.drive_estimate.set(
+                programs
+                    .iter()
+                    .filter_map(|app| app.bytes_on(disk))
+                    .fold(0, u64::saturating_add),
+            );
+            self.enable(ALL_MODE, drive.is_some());
             self.enable(FILES_MODE, drive.is_some());
-            self.sync_scope(hwnd);
         }
-        let mut items: Vec<_> = visible.iter().map(|&i| programs[i].name.clone()).collect();
-        if self.disk.active.get() && drive.is_some() && !self.disk.zoom.get() {
-            items.extend(["其他".to_owned(), "可用".to_owned()]);
-        }
+        let items: Vec<_> = visible.iter().map(|&i| programs[i].name.clone()).collect();
         let selected = previous.and_then(|id| visible.iter().position(|&i| programs[i].id == id));
         drop(programs);
         *self.visible_programs.borrow_mut() = visible;
@@ -2277,9 +2507,11 @@ impl Ui {
     }
 
     fn start_work(&self, job: impl FnOnce() -> Work + Send + 'static) {
-        self.refresh.borrow_mut().take();
-        self.registrations.borrow_mut().take();
-        self.next_refresh.set(Instant::now());
+        if self.removal_status.get().is_none() {
+            self.refresh.borrow_mut().take();
+            self.registrations.borrow_mut().take();
+            self.next_refresh.set(Instant::now());
+        }
         let (sender, receiver) = mpsc::channel();
         *self.work.borrow_mut() = Some(receiver);
         self.sync_program_buttons();
@@ -2332,6 +2564,7 @@ impl Ui {
     }
 
     fn poll(&self, hwnd: HWND) {
+        self.collect_icons();
         self.poll_analysis(hwnd);
         self.poll_update(hwnd);
         self.poll_refresh(hwnd);
@@ -2365,6 +2598,11 @@ impl Ui {
             self.start_work(move || Work::Forced(uninstall::installed_with_metadata(), result));
         }
         let ready = self.work.borrow().as_ref().map(Receiver::try_recv);
+        if matches!(ready, Some(Ok(_) | Err(mpsc::TryRecvError::Disconnected)))
+            && self.removal_status.take().is_some()
+        {
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+        }
         match ready {
             Some(Ok(work)) => {
                 self.work.borrow_mut().take();
@@ -2399,14 +2637,25 @@ impl Ui {
                     Err(error) => self.alert(hwnd, format!("无法保存跟踪记录（{error}）")),
                 }
             }
-            Work::RemovedPath(path, result) => {
+            Work::Blocked(plan, owners) => {
+                let prompt = owners.prompt(plan.path());
+                if message_box(hwnd, &prompt, MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES
+                    && self.work.borrow().is_none()
+                    && self.force_job.borrow().is_none()
+                {
+                    self.remove_path(hwnd, plan, Some(owners));
+                }
+            }
+            Work::RemovedPath(path, result) => match result {
+                Ok(drives) => self.path_removed(hwnd, &path, drives),
+                Err(error) => self.alert(hwnd, error.to_string()),
+            },
+            Work::EmptiedBin(drives, result) => {
+                if self.update_drives(hwnd, drives) && self.disk.active.get() {
+                    self.filter_programs(hwnd, self.selected_program().map(|app| app.id));
+                }
                 if let Err(error) = result {
-                    self.alert(hwnd, format!("未能删除（{error}）"));
-                } else {
-                    self.portable_job.take();
-                    self.portable.take();
-                    self.path_removed(hwnd, &path);
-                    self.load_page(hwnd);
+                    self.alert(hwnd, error);
                 }
             }
             Work::Forced(programs, result) => {
@@ -2450,7 +2699,7 @@ impl Ui {
             }
             return;
         }
-        if matches!(id, FILE_SEARCH | FILE_STOP | FILE_ANALYZE) {
+        if matches!(id, FILE_SEARCH | FILE_STOP | FILE_LIST) {
             self.file_command(hwnd, id, notification);
             return;
         }
@@ -2476,7 +2725,6 @@ impl Ui {
             }
             if notification == CBN_SELCHANGE {
                 if id == DRIVE_SELECT {
-                    self.disk.reset_zoom();
                     self.filter_programs(hwnd, None);
                     return;
                 }
@@ -2509,11 +2757,7 @@ impl Ui {
                 unsafe { InvalidateRect(hwnd, null(), 0) };
             }
             if notification == LBN_DBLCLK {
-                if self.other_selected() {
-                    self.open_breakdown(hwnd, true);
-                } else {
-                    self.command(hwnd, STANDARD, 0);
-                }
+                self.command(hwnd, STANDARD, 0);
             }
             return;
         }
@@ -2767,11 +3011,6 @@ impl Ui {
             paint.bounds(0, 0, layout.sidebar, layout.height),
             BG,
         );
-        fill(
-            memory,
-            paint.bounds(layout.sidebar - 1, 0, 1, layout.height),
-            BORDER,
-        );
         frame::paint(hwnd, &paint, layout);
         if self.updater.borrow().downloading {
             paint.text(
@@ -2786,29 +3025,17 @@ impl Ui {
                 DT_LEFT,
             );
         }
-        let bottom = layout.footer();
-        paint.rule(GUTTER, bottom - GUTTER, layout.sidebar - 2 * GUTTER);
-        visuals::glyph(
-            memory,
-            paint.px((RAIL - ACTION_ICON) / 2),
-            paint.px(bottom + (CONTROL_HEIGHT - ACTION_ICON) / 2),
-            paint.px(ACTION_ICON),
-            MUTED,
+        let footer = paint.bounds(0, layout.bottom() - NAV_FOOTER, layout.sidebar, NAV_FOOTER);
+        paint.sidebar_item(
+            footer,
             Glyph::Display,
+            22,
+            MUTED,
+            self.status.borrow().windows,
+            12,
+            blend(BG, MUTED, layout.label_opacity()),
+            layout,
         );
-        if layout.label_opacity() > 0. {
-            paint.text(
-                NAV_INSET + NAV_LABEL_X,
-                bottom,
-                layout.sidebar - NAV_LABEL_X - 2 * NAV_INSET,
-                CONTROL_HEIGHT,
-                self.status.borrow().windows,
-                12,
-                400,
-                blend(BG, MUTED, layout.label_opacity()),
-                DT_LEFT,
-            );
-        }
         match self.page.get() {
             STARTUP => self.paint_startup(&paint),
             SETTINGS => self.paint_settings(&paint),
@@ -2858,9 +3085,8 @@ impl Ui {
             MUTED,
             DT_LEFT,
         );
-        paint.solid(
+        paint.capsule(
             paint.bounds(layout.days_x(), DURATION_Y, DAYS_WIDTH, CONTROL_HEIGHT),
-            CORNER,
             motion::field(self.control(DAYS), false),
         );
         let today = Date::today();
@@ -2872,7 +3098,7 @@ impl Ui {
             PauseState::Paused { until, .. } if !self.pause_edited.get() => {
                 ("恢复日期", until.split(' ').next().unwrap_or(until).into())
             }
-            PauseState::External | PauseState::Unavailable => ("恢复日期", "—".into()),
+            PauseState::External | PauseState::Unavailable => ("恢复日期", String::new()),
             _ => (
                 "计划恢复日期",
                 self.days(today)
@@ -2988,7 +3214,7 @@ impl Ui {
         let hot = self.search_hot.get();
         let surface = motion::field(edit, hot);
         let bounds = paint.bounds(left, PAGE_TOP, width, CONTROL_HEIGHT);
-        visuals::rounded_rect(paint.dc, bounds, bounds.bottom - bounds.top, surface);
+        paint.capsule(bounds, surface);
         if filtered && progress < 0.20 {
             paint.solid(
                 paint.bounds(left + 25, PAGE_TOP + 7, 4, 4),
@@ -3102,9 +3328,9 @@ impl Ui {
                 .join("   /   ");
                 paint.text(
                     left,
-                    row_y - 68,
+                    layout.detail_top(),
                     layout.width,
-                    26,
+                    DETAIL_LINE,
                     &app.name,
                     15,
                     600,
@@ -3113,9 +3339,9 @@ impl Ui {
                 );
                 paint.text(
                     left,
-                    row_y - 42,
+                    layout.detail_top() + DETAIL_LINE,
                     layout.width,
-                    22,
+                    DETAIL_LINE,
                     &details,
                     12,
                     400,
@@ -3124,7 +3350,9 @@ impl Ui {
                 );
             }
         }
-        let info = if self.programs.borrow().is_empty() && self.refresh.borrow().is_some() {
+        let info = if let Some(status) = self.removal_status.get() {
+            status.into()
+        } else if self.programs.borrow().is_empty() && self.refresh.borrow().is_some() {
             "正在读取…".into()
         } else if self.work.borrow().is_some() {
             "处理中…".into()
@@ -3146,12 +3374,11 @@ impl Ui {
 
     fn program_summary(&self) -> String {
         let count = self.visible_programs.borrow().len();
-        let size = if count > 0 && self.disk.known_sizes.get() == 0 {
-            "—".to_owned()
+        if count > 0 && self.disk.known_sizes.get() == 0 {
+            format!("{count} 程序")
         } else {
-            disk::bytes(self.disk.estimate.get())
-        };
-        format!("{count} 个程序 / {size}")
+            format!("{count} 程序 / {}", disk::bytes(self.disk.estimate.get()))
+        }
     }
 
     unsafe fn draw_program_icon(&self, paint: &Paint, app: &uninstall::App, x: i32, y: i32) {
@@ -3169,7 +3396,7 @@ impl Ui {
         let mut icons = self.program_icons.borrow_mut();
         if let Some(icon) = icons
             .entry(app.id.clone())
-            .or_insert_with(|| app.load_icon(scale(19, self.dpi.get())))
+            .or_insert_with(|| app.load_icon(scale(19, self.dpi.get())).map(Into::into))
         {
             icon.draw(paint.dc, x, y, size);
         } else {
@@ -3192,9 +3419,7 @@ impl Ui {
         };
         let bounds = item.rcItem;
         if matches!(id, UPDATE_UNIT | DRIVE_SELECT) {
-            if item.itemState & ODS_COMBOBOXEDIT == 0 {
-                self.draw_combo_option(id, item, &paint);
-            }
+            self.draw_combo_option(id, item, &paint);
             return;
         }
         if id == START_LIST {
@@ -3206,13 +3431,13 @@ impl Ui {
             self.draw_profile_row(item, &paint);
             return;
         }
-        if id == PROGRAMS {
+        if matches!(id, PROGRAMS | FILE_LIST) {
             paint.list_row(item);
             if item.itemID == u32::MAX {
                 return;
             }
             if self.disk.active.get() {
-                self.draw_disk_row(&paint, item.itemID as usize, bounds);
+                self.draw_disk_row(&paint, id, item.itemID as usize, bounds);
                 return;
             }
             let visible = self.visible_programs.borrow();
@@ -3239,7 +3464,7 @@ impl Ui {
                         badge_top + height,
                     );
                     paint.solid(badge, CORNER, RAISED);
-                    paint.text_in(badge, &format!("{drive}:"), 11, 600, EMPHASIS, DT_CENTER);
+                    paint.text_in(badge, &format!("{drive}盘"), 11, 600, EMPHASIS, DT_CENTER);
                     298
                 } else {
                     340
@@ -3279,20 +3504,13 @@ impl Ui {
                         left + paint.px(dx + 509),
                         bottom,
                     ),
-                    if app.publisher.is_empty() {
-                        "—"
-                    } else {
-                        &app.publisher
-                    },
+                    &app.publisher,
                     12,
                     400,
                     MUTED,
                     DT_LEFT,
                 );
-                let size = app
-                    .bytes_on(None)
-                    .map(disk::bytes)
-                    .unwrap_or_else(|| "—".into());
+                let size = app.bytes_on(None).map(disk::bytes).unwrap_or_default();
                 paint.text_in(
                     rect(
                         left + paint.px(dx + 522),
@@ -3306,11 +3524,6 @@ impl Ui {
                     MUTED,
                     DT_LEFT,
                 );
-                let date = if app.installed.is_empty() {
-                    "—"
-                } else {
-                    &app.installed
-                };
                 paint.text_in(
                     rect(
                         left + paint.px(dx + 607),
@@ -3318,7 +3531,7 @@ impl Ui {
                         bounds.right - paint.px(5),
                         bottom,
                     ),
-                    date,
+                    &app.installed,
                     12,
                     400,
                     MUTED,
@@ -3376,25 +3589,40 @@ impl Ui {
         let primary =
             matches!(id, PAUSE | TRACK) || id == START_INVALID && self.startup.invalid.get();
         if let Some(index) = NAV_TABS.iter().position(|&tab| tab == id) {
-            let weight = self.nav_weights.get()[index];
-            let base = motion::color(hwnd, 0, if active { HOVER } else { BG }, pressed);
-            let surface = if pressed {
-                gray(72)
-            } else {
-                blend(base, SELECTION, weight)
-            };
-            fill(dc, bounds, BG);
-            let mut row = bounds;
-            row.top += paint.px(2);
-            row.bottom -= paint.px(2);
-            paint.solid(row, CORNER, surface);
-            if weight > 0.0 {
-                let marker = blend(surface, TEXT, weight);
-                paint.solid(paint.bounds(5, 14, 3, 16), 3, marker);
-            }
-            let size = paint.px(20);
             let layout = self.bounds.get();
-            let x = paint.px(NAV_ICON_X);
+            let weights = self.nav_weights.get();
+            let weight = weights[index];
+            let base = motion::color(hwnd, 0, if active { HOVER } else { BG }, pressed);
+            let surface = if pressed { gray(72) } else { base };
+            fill(dc, bounds, BG);
+            if surface != BG {
+                let row = paint.nav_square(layout, index, bounds, index as f32);
+                paint.solid(row, CORNER, surface);
+            }
+            // The existing easing weights also preserve the current position
+            // when another click reverses a slide before it settles.
+            let position = weights[..NAV_TABS.len()]
+                .iter()
+                .enumerate()
+                .map(|(i, w)| i as f32 * w)
+                .sum();
+            let selected = paint.nav_square(layout, index, bounds, position);
+            if selected.bottom > 0 && selected.top < bounds.bottom {
+                paint.solid(selected, CORNER, if pressed { surface } else { SELECTION });
+                let marker = paint.px(14);
+                let top = selected.top + (selected.bottom - selected.top - marker) / 2
+                    - paint.px(layout.label_height() / 5);
+                paint.solid(
+                    rect(
+                        selected.left + paint.px(4),
+                        top,
+                        selected.left + paint.px(7),
+                        top + marker,
+                    ),
+                    3,
+                    TEXT,
+                );
+            }
             let glyph = match id {
                 STARTUP => Glyph::Startup,
                 SETTINGS => Glyph::Settings,
@@ -3406,23 +3634,20 @@ impl Ui {
             } else {
                 blend(MUTED, TEXT, weight)
             };
-            visuals::glyph(dc, x, (bounds.bottom - size) / 2, size, icon_color, glyph);
-            if layout.label_opacity() > 0. {
-                let mut label = bounds;
-                label.left = paint.px(NAV_LABEL_X);
-                paint.text_in(
-                    label,
-                    &window_text(hwnd),
-                    14,
-                    400,
-                    blend(
-                        surface,
-                        blend(EMPHASIS, TEXT, weight),
-                        layout.label_opacity(),
-                    ),
-                    DT_LEFT,
-                );
-            }
+            paint.sidebar_item(
+                bounds,
+                glyph,
+                NAV_ICON_SIZE,
+                icon_color,
+                &window_text(hwnd),
+                12,
+                blend(
+                    blend(surface, SELECTION, weight),
+                    blend(EMPHASIS, TEXT, weight),
+                    layout.label_opacity(),
+                ),
+                layout,
+            );
             return;
         }
         if let Some(index) = DISCLOSURES.iter().position(|&button| button == id) {
@@ -3442,8 +3667,19 @@ impl Ui {
                 pressed,
             );
             paint.solid(bounds, CORNER, surface);
+            if root {
+                let size = paint.px(NAV_TOGGLE_ICON);
+                visuals::glyph(
+                    dc,
+                    (bounds.right - size) / 2,
+                    (bounds.bottom - size) / 2,
+                    size,
+                    if active { TEXT } else { MUTED },
+                    Glyph::Sidebar,
+                );
+                return;
+            }
             let size = paint.px(16);
-            let layout = self.bounds.get();
             let x = bounds.right - size - paint.px(14);
             visuals::glyph(
                 dc,
@@ -3453,26 +3689,9 @@ impl Ui {
                 MUTED,
                 Glyph::Disclosure(self.nav_weights.get()[NAV_TABS.len() + index]),
             );
-            if root && layout.label_opacity() == 0. {
-                return;
-            }
             let mut label = bounds;
-            label.left = paint.px(if root { NAV_ICON_X } else { 16 });
-            if root {
-                let tint = blend(surface, MUTED, layout.label_opacity());
-                let size = paint.px(20);
-                visuals::glyph(
-                    dc,
-                    label.left,
-                    (bounds.bottom - size) / 2,
-                    size,
-                    tint,
-                    Glyph::Toolbox,
-                );
-                label.left = paint.px(NAV_LABEL_X);
-                label.right = x;
-                paint.text_in(label, &window_text(hwnd), 13, 600, tint, DT_LEFT);
-            } else {
+            label.left = paint.px(16);
+            {
                 let size = paint.px(24);
                 visuals::glyph(
                     dc,
@@ -3485,7 +3704,7 @@ impl Ui {
                 label.left += paint.px(36);
                 paint.text_in(label, &window_text(hwnd), 17, 600, TEXT, DT_LEFT);
             }
-            if id == UPDATES_GROUP {
+            {
                 let (tag, color) = match self.status.borrow().pause {
                     PauseState::Ready => ("正常更新", GREEN),
                     PauseState::Paused { expired: true, .. } => ("等待恢复", AMBER),
@@ -3551,8 +3770,6 @@ impl Ui {
         );
         let glyph = match id {
             FILE_STOP if self.files.running() => Glyph::Pause,
-            FILE_ANALYZE if self.files.folders.get() => Glyph::Document,
-            FILE_ANALYZE => Glyph::Folder,
             FILE_STOP => Glyph::Search,
             START_INVALID if self.startup.invalid.get() => Glyph::List,
             START_INVALID => Glyph::Search,
@@ -3785,7 +4002,7 @@ unsafe fn update_hot_row(list: HWND, cursor: Option<POINT>) {
             TrackMouseEvent(&mut track);
         }
     }
-    if GetDlgCtrlID(list) == PROGRAMS as i32 + 1 {
+    if matches!((GetDlgCtrlID(list) - 1) as usize, PROGRAMS | FILE_LIST) {
         let map = GetDlgItem(GetParent(list), DISK_MAP as i32 + 1);
         if !map.is_null() && IsWindowVisible(map) != 0 {
             InvalidateRect(map, null(), 0);
@@ -3946,7 +4163,7 @@ unsafe fn paint_combo(hwnd: HWND, dc: HDC, bounds: RECT) {
             PANEL
         },
     );
-    visuals::rounded_rect(dc, bounds, bounds.bottom - bounds.top, surface);
+    paint.capsule(bounds, surface);
     let index = SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as u32;
     let label = combo_text(hwnd, index);
     let mut text = inset_x(bounds, paint.px(13));
@@ -4026,9 +4243,16 @@ unsafe fn queue_popup_paint(hwnd: HWND) {
 }
 
 unsafe fn disable_system_popup_border(hwnd: HWND) {
-    const BORDER_COLOR: u32 = 34;
-    let none = 0xffff_fffeu32;
-    DwmSetWindowAttribute(hwnd, BORDER_COLOR, (&none as *const u32).cast(), 4);
+    // Earlier builds reject DWMWA_BORDER_COLOR with E_INVALIDARG.
+    if !matches!(system::windows_build(), Some(system::WINDOWS_11_BUILD..)) {
+        return;
+    }
+    DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR as u32,
+        (&DWMWA_COLOR_NONE as *const u32).cast(),
+        size_of::<u32>() as u32,
+    );
 }
 
 unsafe fn round_popup_window(hwnd: HWND) {
@@ -4302,7 +4526,11 @@ fn font(size: i32, weight: i32, dpi: i32) -> HFONT {
 }
 
 fn uninstall_glyph(id: usize) -> Glyph {
-    Glyph::Uninstall { force: id == FORCE }
+    if id == FORCE {
+        Glyph::ForceUninstall
+    } else {
+        Glyph::Uninstall
+    }
 }
 
 enum OptionIcon {
@@ -4318,6 +4546,48 @@ struct Paint {
 impl Paint {
     fn px(&self, value: i32) -> i32 {
         scale(value, self.dpi)
+    }
+
+    // Each native button clips the same moving square to its own row.
+    // Convert absolute row positions before subtracting to avoid DPI seams.
+    fn nav_square(&self, layout: Layout, index: usize, bounds: RECT, position: f32) -> RECT {
+        let (_, first, _, row) = layout.nav(1);
+        let side = self.px(row - NAV_GAP);
+        let x = (bounds.right - side) / 2;
+        let origin = self.px(first + index as i32 * row);
+        let center = first as f32 + (position + 0.5) * row as f32;
+        let y = (center * self.dpi as f32 / 96. - side as f32 / 2.).round() as i32 - origin;
+        rect(x, y, x + side, y + side)
+    }
+
+    fn sidebar_item(
+        &self,
+        bounds: RECT,
+        glyph: Glyph,
+        icon_size: i32,
+        icon_color: u32,
+        label: &str,
+        point: i32,
+        color: u32,
+        layout: Layout,
+    ) {
+        let size = self.px(icon_size);
+        let label_height = self.px(layout.label_height());
+        let top = (bounds.top + bounds.bottom - size - label_height) / 2;
+        visuals::glyph(
+            self.dc,
+            (bounds.left + bounds.right - size) / 2,
+            top,
+            size,
+            icon_color,
+            glyph,
+        );
+        if layout.label_opacity() > 0. {
+            let mut text = bounds;
+            text.top = top + size;
+            text.bottom = text.top + self.px(NAV_LABEL_HEIGHT);
+            self.text_in(text, label, point, 400, color, DT_CENTER);
+        }
     }
 
     fn bounds(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -4348,6 +4618,9 @@ impl Paint {
         color: u32,
         align: u32,
     ) {
+        if text.is_empty() {
+            return;
+        }
         unsafe {
             let font = font(size, weight, self.dpi);
             let prev = SelectObject(self.dc, font);
@@ -4367,6 +4640,10 @@ impl Paint {
 
     fn solid(&self, bounds: RECT, diameter: i32, color: u32) {
         visuals::rounded_rect(self.dc, bounds, self.px(diameter), color);
+    }
+
+    fn capsule(&self, bounds: RECT, color: u32) {
+        visuals::rounded_rect(self.dc, bounds, bounds.bottom - bounds.top, color);
     }
 
     unsafe fn list_row(&self, item: &DRAWITEMSTRUCT) {
@@ -4649,7 +4926,7 @@ mod tests {
             GetClientRect(hwnd, &mut client);
             assert_eq!(client.right, bounds.right - bounds.left);
             assert_eq!(client.bottom, bounds.bottom - bounds.top);
-            assert_eq!(client.bottom, scale(HEIGHT, ui.dpi.get()));
+            assert_eq!(client.bottom, initial_bounds(ui.dpi.get()).bottom);
             let check_gutters = || {
                 let mut window = RECT::default();
                 GetWindowRect(hwnd, &mut window);
@@ -4666,14 +4943,23 @@ mod tests {
                 let close = bounds_of(CLOSE);
                 assert!(((close.top - window.top) - (mode.top - close.bottom)).abs() <= 1);
                 for actual in [
-                    nav.left - window.left,
                     window.right - mode.right,
                     window.right - footer.right,
                     window.bottom - footer.bottom,
                 ] {
                     assert!((gap - actual).abs() <= 1, "expected {gap}, got {actual}");
                 }
-                assert!((mode.top + mode.bottom - tool.top - tool.bottom).abs() <= 2);
+                for id in NAV_TABS.into_iter().chain([TOOL_TREE]) {
+                    let b = bounds_of(id);
+                    let center = window.left * 2 + scale(ui.bounds.get().sidebar, ui.dpi.get());
+                    assert!((b.left + b.right - center).abs() <= 2);
+                }
+                let y = NAV_HEADER + NAV_LABEL_HEIGHT;
+                let dpi = ui.dpi.get();
+                assert_eq!(tool.top - window.top, scale(y, dpi));
+                assert_eq!(tool.bottom - window.top, scale(y + NAV_TOGGLE, dpi));
+                assert!(nav.left - window.left >= gap - 1);
+                assert!(tool.bottom <= nav.top);
             };
             check_gutters();
             let shadow = ui.shadow.handle();
@@ -4801,6 +5087,11 @@ mod tests {
             );
             assert_eq!(GetFocus(), hwnd);
             SetWindowTextW(ui.control(QUERY), wide("").as_ptr());
+            // Keep the real startup scan and periodic refresh from replacing
+            // the two fixture drives while native popups pump messages.
+            ui.refresh.take();
+            ui.next_refresh
+                .set(Instant::now() + Duration::from_secs(60));
             ui.update_drives(
                 hwnd,
                 vec![
@@ -4808,11 +5099,15 @@ mod tests {
                         letter: 'C',
                         total: 100,
                         free: 35,
+                        reserved: 2,
+                        recycled: None,
                     },
                     disk::Drive {
                         letter: 'D',
                         total: 100,
                         free: 20,
+                        reserved: 0,
+                        recycled: None,
                     },
                 ],
             );
@@ -4831,22 +5126,54 @@ mod tests {
             let mut catalog = uninstall::portable::Catalog::default();
             catalog.apps.push(beta);
             ui.merge_portables(hwnd, catalog);
-            assert_eq!(ui.program_summary(), "4 个程序 / 95 B");
+            assert_eq!(ui.program_summary(), "4 程序 / 95 B");
             SetWindowTextW(ui.control(QUERY), wide("Missing").as_ptr());
-            assert_eq!(ui.program_summary(), "1 个程序 / —");
+            assert_eq!(ui.program_summary(), "1 程序");
+            // The filtered fixture has a C drive and no publisher, size or date.
+            let dc = CreateCompatibleDC(null_mut());
+            let p = Paint {
+                dc,
+                dpi: ui.dpi.get(),
+            };
+            let row = p.bounds(0, 0, ui.bounds.get().width, 36);
+            let bitmap = CreateBitmap(row.right, row.bottom, 1, 32, null());
+            let old = SelectObject(dc, bitmap);
+            ui.draw_control(
+                PROGRAMS,
+                &DRAWITEMSTRUCT {
+                    hwndItem: ui.control(PROGRAMS),
+                    hDC: dc,
+                    rcItem: row,
+                    ..Default::default()
+                },
+            );
+            let dx = ui.bounds.get().width - BODY_WIDTH;
+            let bg = GetPixel(dc, p.px(dx + 345), p.px(18));
+            for x in p.px(dx + 350)..row.right - p.px(8) {
+                assert!((p.px(5)..p.px(31)).all(|y| GetPixel(dc, x, y) == bg));
+            }
+            let ink = |x| (p.px(9)..p.px(27)).any(|y| GetPixel(dc, x, y) & 255 > 100);
+            let badge = p.px(dx + 304)..p.px(dx + 341);
+            let left = badge.clone().position(ink).unwrap();
+            let right = badge.rev().position(ink).unwrap();
+            assert!(left.abs_diff(right) <= p.px(3) as usize);
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
             SetWindowTextW(ui.control(QUERY), wide("").as_ptr());
             assert_eq!(ui.visible_programs.borrow().len(), 4);
             let button = |id| {
                 SendMessageW(ui.control(id), BM_CLICK, 0, 0);
                 UpdateWindow(hwnd);
             };
-            assert_eq!(combo_text(ui.control(DRIVE_SELECT), 0), "C 盘   /   100 B");
-            assert_eq!(combo_text(ui.control(DRIVE_SELECT), 1), "D 盘   /   100 B");
+            assert_eq!(combo_text(ui.control(DRIVE_SELECT), 0), "C 盘：100 B");
+            assert_eq!(combo_text(ui.control(DRIVE_SELECT), 1), "D 盘：100 B");
             button(TOOL_TREE);
             if motion::enabled() {
                 std::thread::sleep(SIDEBAR_DURATION / 2);
                 ui.advance_nav(hwnd);
                 assert!((RAIL + 1..SIDEBAR).contains(&ui.bounds.get().sidebar));
+                check_gutters();
                 UpdateWindow(hwnd);
                 std::thread::sleep(SIDEBAR_DURATION / 2);
                 ui.advance_nav(hwnd);
@@ -4857,13 +5184,95 @@ mod tests {
             std::thread::sleep(SIDEBAR_DURATION);
             ui.advance_nav(hwnd);
             assert_eq!(ui.bounds.get().sidebar, SIDEBAR);
+            check_gutters();
             let map = ui.control(DISK_MAP);
             assert_eq!(IsWindowVisible(map), 0);
             button(DISK_MODE);
+            assert!(ui.disk.all.get() && ui.files.active.get());
+            assert!(ui.disk.scope.settled_at(0));
+            // Simulate a continuous corner drag with the native map and list visible.
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let mut original = RECT::default();
+            GetWindowRect(hwnd, &mut original);
+            SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+            for step in (1..=8).chain((0..8).rev()) {
+                let mut next = original;
+                next.right -= step * 5;
+                next.bottom -= step * 3;
+                SendMessageW(
+                    hwnd,
+                    WM_SIZING,
+                    WMSZ_BOTTOMRIGHT as usize,
+                    (&mut next as *mut RECT) as isize,
+                );
+                assert_ne!(
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_COMPOSITED,
+                    0
+                );
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    next.right - next.left,
+                    next.bottom - next.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                ui.check_disk_alignment(hwnd);
+                for surface in [hwnd, map, ui.control(FILE_LIST), ui.control(UNINSTALL)] {
+                    assert_eq!(
+                        GetUpdateRect(surface, null_mut(), 0),
+                        0,
+                        "pending paint at step {step}"
+                    );
+                }
+                // Sample the newly exposed right gutter and map edge before
+                // another message cycle can cover up stale pixels.
+                let dc = GetDC(hwnd);
+                let edge = GetPixel(
+                    dc,
+                    next.right - next.left - scale(6, ui.dpi.get()),
+                    (next.bottom - next.top) / 2,
+                );
+                ReleaseDC(hwnd, dc);
+                assert_eq!(edge, CANVAS, "right gutter at step {step}");
+                let dc = GetDC(map);
+                let edge = GetPixel(dc, 0, 0);
+                ReleaseDC(map, dc);
+                assert_eq!(edge, PANEL, "map edge at step {step}");
+            }
+            SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+            assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), style);
+            ui.check_free_tracks();
+            button(APPS_MODE);
+            if motion::enabled() {
+                assert!(!ui.disk.scope.settled_at(1));
+            }
+            ui.finish_map_motion();
+            SendMessageW(hwnd, WM_TIMER, SCOPE_TIMER, 0);
+            assert!(ui.disk.scope.settled_at(1));
             assert_ne!(IsWindowVisible(map), 0);
             ui.check_disk_alignment(hwnd);
             let combo = ui.control(DRIVE_SELECT);
             let popup = combo_list(combo).unwrap();
+            // Sample the real DC before WM_PAINT can overwrite a native focus flash.
+            let check_combo_focus = |control: HWND| {
+                UpdateWindow(control);
+                let sample = || {
+                    let dc = GetDC(control);
+                    let color = GetPixel(dc, scale(9, ui.dpi.get()), scale(18, ui.dpi.get()));
+                    ReleaseDC(control, dc);
+                    color
+                };
+                let surface = sample();
+                assert_ne!(surface, CLR_INVALID);
+                SetFocus(control);
+                assert_eq!(GetFocus(), control);
+                assert_eq!(sample(), surface);
+                SetFocus(hwnd);
+                assert_eq!(sample(), surface);
+            };
+            check_combo_focus(combo);
             assert_eq!(
                 SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0) as i32,
                 scale(disk::DRIVE_HEIGHT, ui.dpi.get())
@@ -4944,7 +5353,7 @@ mod tests {
             }
             assert_eq!(ui.combo_index(DRIVE_SELECT), Some(0));
             assert_eq!(ui.visible_programs.borrow().len(), 2);
-            assert_eq!(ui.program_summary(), "2 个程序 / 45 B");
+            assert_eq!(ui.program_summary(), "2 程序 / 45 B");
             ui.test_disk_hover();
             let notify_click = |id| {
                 let mut rc = RECT::default();
@@ -4982,7 +5391,7 @@ mod tests {
                 SendMessageW(map, WM_LBUTTONUP, 0, location);
                 assert_eq!(ui.selected(PROGRAMS), Some(index));
             };
-            hit_tile(3);
+            ui.clear_selection(hwnd);
             assert!(ui.selected_program().is_none());
             let check_menu = |index| {
                 UpdateWindow(map);
@@ -4996,78 +5405,28 @@ mod tests {
                     .1;
                 menu::test_folder_menu(map, tile)
             };
-            check_menu(3);
             menu::test_deletion_options(&ui, hwnd);
-            ui.test_file_overview(hwnd);
+            ui.test_file_results(hwnd);
             ShowWindow(hwnd, SW_MAXIMIZE);
             UpdateWindow(hwnd);
             assert_ne!(IsZoomed(hwnd), 0);
             ui.check_disk_alignment(hwnd);
             assert_eq!(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION, 0);
-            let region = ui.disk.file_region.get().unwrap();
-            let rest = ui
-                .disk
-                .areas
-                .borrow()
-                .iter()
-                .find(|(row, _)| *row == 2)
-                .unwrap()
-                .1;
-            assert_eq!(
-                (region.left, region.right, region.top),
-                (rest.left, rest.right, rest.bottom)
-            );
-            assert_eq!(check_menu(disk::FILE_ROW), Some(false));
-            assert!(check_menu(disk::FILE_ROW + 1).is_some());
-            assert_ne!(IsZoomed(hwnd), 0);
             ShowWindow(hwnd, SW_RESTORE);
             UpdateWindow(hwnd);
-            UpdateWindow(map);
-            let overview = ui.disk.areas.borrow().clone();
-            assert!(overview.iter().any(|(i, _)| *i == disk::FILE_ROW + 1));
-            assert_eq!(IsWindowEnabled(ui.control(FORCE)), 0);
-            assert!(ui.disk.backgrounds.borrow().values().any(Option::is_some));
-            let origin_group = ui.disk.file_region.get().unwrap();
             button(FILES_MODE);
+            ui.finish_map_motion();
             assert!(ui.files.active.get());
             assert!(!ui.files.running());
-            if motion::enabled() {
-                let zoom = ui.files.zoom.borrow();
-                let zoom = zoom.as_ref().unwrap();
-                let mut full = RECT::default();
-                GetClientRect(map, &mut full);
-                let shape = |r: RECT| (r.left, r.top, r.right, r.bottom);
-                assert_eq!(shape(zoom.viewport(full, 0.)), shape(origin_group));
-                assert_eq!(shape(zoom.viewport(full, 1.)), shape(full));
-                let mid = zoom.viewport(full, 0.5);
-                assert!(
-                    mid.top > 0 && mid.top < origin_group.top && mid.right > origin_group.right
-                );
-            }
-            for (row, bounds) in overview
-                .into_iter()
-                .filter(|(row, _)| *row >= disk::FILE_ROW)
-            {
-                let origin = ui.files.origins.borrow()[row - disk::FILE_ROW];
-                let tuple = |r: RECT| (r.left, r.top, r.right, r.bottom);
-                assert_eq!(tuple(origin), tuple(bounds));
-            }
+            ui.check_disk_alignment(hwnd);
             assert_eq!(IsWindowVisible(ui.control(PROGRAMS)), 0);
-            assert_ne!(IsWindowVisible(map), 0);
+            assert_ne!(IsWindowVisible(ui.control(FILE_LIST)), 0);
+            assert_eq!(check_menu(0), Some(false));
+            assert!(check_menu(1).is_some());
             ui.test_file_map();
-            button(ALL_MODE);
-            if motion::enabled() {
-                assert!(ui.files.returning.get());
-                let target = ui.files.zoom.borrow().as_ref().unwrap().from;
-                let shape = |r: RECT| (r.left, r.top, r.right, r.bottom);
-                assert_eq!(shape(target), shape(origin_group));
-                std::thread::sleep(Duration::from_millis(115));
-                SendMessageW(map, WM_TIMER, disk::FILE_TICK, 0);
-                UpdateWindow(map);
-                assert!((0.01..0.99).contains(&ui.files.stretch.value.get()));
-                std::thread::sleep(Duration::from_millis(225));
-                SendMessageW(map, WM_TIMER, disk::FILE_TICK, 0);
-            }
+            ui.test_overview(hwnd);
+            button(APPS_MODE);
+            ui.finish_map_motion();
             assert!(!ui.files.active.get());
             assert_ne!(IsWindowVisible(map), 0);
             hit_tile(1);
@@ -5088,16 +5447,12 @@ mod tests {
             assert_eq!(IsWindowEnabled(ui.control(FORCE)), 0);
             assert_eq!(window_text(ui.control(STANDARD)), "打开文件夹");
             check_menu(1);
-            button(APPS_MODE);
-            std::thread::sleep(Duration::from_millis(330));
-            SendMessageW(map, WM_TIMER, disk::ZOOM_TICK, 0);
             hit_tile(0);
             assert_eq!(ui.disk.areas.borrow().len(), 2);
             check_menu(0);
             button(FILES_MODE);
+            ui.finish_map_motion();
             assert!(ui.files.active.get());
-            assert_eq!(ui.files.stretch.value.get(), 1.);
-            assert!(ui.files.zoom.borrow().is_none());
             assert_eq!(ui.files.tiles.borrow().len(), 2);
             assert!(
                 !ui.files.running(),
@@ -5106,23 +5461,23 @@ mod tests {
             check_menu(1);
             assert_eq!(IsWindowVisible(ui.control(PROGRAMS)), 0);
             button(APPS_MODE);
-            assert!(!ui.files.active.get() && ui.disk.zoom.get());
-            assert_eq!(ui.disk.stretch.value.get(), 1.);
+            assert!(!ui.files.active.get());
             assert_ne!(IsWindowVisible(ui.control(PROGRAMS)), 0);
+            assert_eq!(IsWindowVisible(ui.control(FILE_LIST)), 0);
             button(FILES_MODE);
-            button(ALL_MODE);
-            if motion::enabled() {
-                assert!(ui.files.returning.get() && ui.files.zoom.borrow().is_some());
-                button(FILES_MODE);
-                assert!(!ui.files.returning.get() && ui.files.active.get());
-                button(APPS_MODE);
-                assert_eq!(ui.disk.stretch.value.get(), 1.);
-            }
+            button(APPS_MODE);
             SendMessageW(ui.control(DRIVE_SELECT), CB_SETCURSEL, 1, 0);
             ui.command(hwnd, DRIVE_SELECT, CBN_SELCHANGE);
-            assert_eq!(ui.selected_program().unwrap().name, "Third");
-            assert_eq!(ui.program_summary(), "1 个程序 / 50 B");
-            assert!(!ui.disk.zoom.get());
+            assert_eq!(
+                ui.selected_program().map(|app| app.name).as_deref(),
+                Some("Third"),
+                "cleared={} scope={} selected={:?} visible={:?}",
+                ui.cleared.get(),
+                ui.files.active.get(),
+                ui.selected(PROGRAMS),
+                ui.visible_programs.borrow()
+            );
+            assert_eq!(ui.program_summary(), "1 程序 / 50 B");
             SetWindowPos(
                 hwnd,
                 null_mut(),
@@ -5134,11 +5489,26 @@ mod tests {
             );
             check_gutters();
             ui.check_disk_alignment(hwnd);
-            hit_tile(2);
+            hit_tile(0);
+            assert_eq!(ui.disk.areas.borrow().len(), 1);
             button(LIST_MODE);
             assert_eq!(ui.visible_programs.borrow().len(), 4);
             assert_eq!(IsWindowVisible(map), 0);
+            assert!(ui.disk.scope.settled_at(0));
+            button(DISK_MODE);
+            assert!(ui.disk.scope.settled_at(0));
+            button(FILES_MODE);
+            button(LIST_MODE);
+            button(DISK_MODE);
+            SendMessageW(hwnd, WM_TIMER, SCOPE_TIMER, 0);
+            assert!(ui.disk.all.get() && ui.disk.scope.settled_at(0));
+            button(LIST_MODE);
             ui.switch_page(hwnd, STARTUP);
+            // The menu pumps messages. Keep a late system report from replacing
+            // the sample rows while the test is selecting a command.
+            ui.refresh.take();
+            ui.next_refresh
+                .set(Instant::now() + Duration::from_secs(60));
             ui.update_startup(hwnd, Ok(startup::fixture()));
             UpdateWindow(hwnd);
             let list = ui.control(START_LIST);
@@ -5293,6 +5663,8 @@ mod tests {
                 assert_eq!(popup_motion::page_active(hwnd), motion::enabled());
                 if page == SETTINGS {
                     let days = ui.control(DAYS);
+                    EnableWindow(ui.control(UPDATE_UNIT), 1);
+                    check_combo_focus(ui.control(UPDATE_UNIT));
                     EnableWindow(days, 1);
                     click(layout.days_x() + 2, DURATION_Y + 12);
                     assert_eq!(GetFocus(), days);
@@ -5395,6 +5767,29 @@ mod tests {
                 GetWindowRect(ui.control(UPDATE_UNIT), &mut unit);
                 assert!(field.right < unit.left && field.left < field.right);
                 assert!(shown(DAYS) && shown(UPDATE_UNIT));
+                let dc = CreateCompatibleDC(null_mut());
+                let bitmap = CreateBitmap(bounds.right, bounds.bottom, 1, 32, null());
+                let previous = SelectObject(dc, bitmap);
+                let paint = Paint { dc, dpi };
+                ui.paint_settings(&paint);
+                let x = ui.bounds.get().days_x();
+                for edge in [x + 3, x + DAYS_WIDTH - 3] {
+                    assert_eq!(
+                        GetPixel(dc, paint.px(edge), paint.px(DURATION_Y + 3)),
+                        PANEL
+                    );
+                    assert_ne!(
+                        GetPixel(
+                            dc,
+                            paint.px(edge),
+                            paint.px(DURATION_Y + CONTROL_HEIGHT / 2)
+                        ),
+                        PANEL
+                    );
+                }
+                SelectObject(dc, previous);
+                DeleteObject(bitmap);
+                DeleteDC(dc);
             }
             DestroyWindow(hwnd);
         }
@@ -5402,12 +5797,13 @@ mod tests {
 
     #[test]
     fn action_icons_and_labels_fit_at_common_dpi() {
+        let _com = system::shell_apartment().unwrap();
         let _graphics = GraphicsLibrary::start();
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let bitmap = CreateBitmap(400, 80, 1, 32, null());
             let old = SelectObject(dc, bitmap);
-            for dpi in [96, 120, 144, 192] {
+            for dpi in [96, 120, 144, 168, 192] {
                 let paint = Paint { dc, dpi };
                 for (width, label, glyph, point) in [
                     (ACTION_WIDTH, "常规卸载", uninstall_glyph(STANDARD), 13),
@@ -5445,9 +5841,12 @@ mod tests {
                     ("常规卸载", uninstall_glyph(STANDARD), ACTION_ICON),
                     ("强制卸载", uninstall_glyph(FORCE), ACTION_ICON),
                     ("跟踪安装", Glyph::Track, ACTION_ICON),
-                    ("软件卸载", Glyph::Programs, 20),
-                    ("系统设置", Glyph::Settings, 20),
-                    ("隐私与账户", Glyph::Privacy, 20),
+                    ("软件卸载", Glyph::Programs, NAV_ICON_SIZE),
+                    ("切换侧边栏", Glyph::Sidebar, NAV_TOGGLE_ICON),
+                    ("自启动项", Glyph::Startup, NAV_ICON_SIZE),
+                    ("系统设置", Glyph::Settings, NAV_ICON_SIZE),
+                    ("隐私与账户", Glyph::Privacy, NAV_ICON_SIZE),
+                    ("Windows", Glyph::Display, 22),
                 ] {
                     let side = paint.px(size);
                     fill(dc, rect(0, 0, side, side), BG);
@@ -5463,10 +5862,17 @@ mod tests {
                             }
                         }
                     }
+                    // The navigation glyphs scale from the same 24-unit canvas.
+                    let minimum = if size == NAV_ICON_SIZE {
+                        side * 3 / 4
+                    } else {
+                        paint.px(size - 6)
+                    };
                     assert!(
-                        ink.right - ink.left >= paint.px(size - 6)
-                            && ink.bottom - ink.top >= paint.px(size - 6),
-                        "{name} {dpi}"
+                        ink.right - ink.left >= minimum && ink.bottom - ink.top >= minimum,
+                        "{name} {dpi} ink {}x{} / {side}",
+                        ink.right - ink.left,
+                        ink.bottom - ink.top
                     );
                     assert!(
                         (ink.left + ink.right - side).abs() <= 1
@@ -5482,13 +5888,72 @@ mod tests {
     }
 
     #[test]
+    fn nav_slide_is_one_square_across_row_boundaries() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let p = Paint {
+                dc: null_mut(),
+                dpi,
+            };
+            for sidebar in RAIL..=SIDEBAR {
+                for height in [MIN_HEIGHT, HEIGHT] {
+                    let layout = Layout::with_sidebar(WIDTH, height, sidebar);
+                    for pos in [0., 0.5, 1.5, 2.25, 3.] {
+                        let mut previous = None;
+                        for index in 0..NAV_TABS.len() {
+                            let (x, y, w, h) = layout.nav(index as i32 + 1);
+                            let row = p.bounds(x, y, w, h);
+                            let bounds = rect(0, 0, row.right - row.left, row.bottom - row.top);
+                            let square = p.nav_square(layout, index, bounds, pos);
+                            let side = square.right - square.left;
+                            assert_eq!(side, square.bottom - square.top);
+                            assert!(square.left >= 0 && square.right <= bounds.right);
+                            let global = (row.left + square.left, row.top + square.top, side);
+                            if let Some(last) = previous {
+                                assert_eq!(global, last);
+                            }
+                            previous = Some(global);
+                            if pos == index as f32 {
+                                assert!(square.top > 0 && square.bottom < bounds.bottom);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_toggle_tracks_center_at_fixed_height_throughout_animation() {
+        for sidebar in RAIL..=SIDEBAR {
+            let layout = Layout::with_sidebar(MIN_WIDTH, MIN_HEIGHT, sidebar);
+            let (x, y, w, h) = layout.nav(0);
+            assert_eq!(
+                (y, w, h),
+                (NAV_HEADER + NAV_LABEL_HEIGHT, NAV_TOGGLE, NAV_TOGGLE)
+            );
+            assert!((2 * x + w - sidebar).abs() <= 1);
+            assert!(y + h <= layout.nav(1).1);
+        }
+    }
+
+    #[test]
     fn all_pages_fit_the_minimum_window() {
         for compact in [false, true] {
             let layout = Layout::new(MIN_WIDTH, MIN_HEIGHT, compact);
             assert_eq!(layout.right(), MIN_WIDTH - GUTTER);
             assert_eq!(layout.bottom(), MIN_HEIGHT - GUTTER);
-            assert_eq!(layout.nav(1).0, GUTTER);
-            assert_eq!(layout.nav(0).1 * 2 + NAV_ROW, 2 * PAGE_TOP + CONTROL_HEIGHT);
+            assert!(layout.nav(1).0 >= GUTTER);
+            let mut bottom = NAV_HEADER + layout.label_height();
+            for i in 0..=NAV_TABS.len() as i32 {
+                let (x, y, width, height) = layout.nav(i);
+                assert!(y >= bottom);
+                assert_eq!(2 * x + width, layout.sidebar);
+                if i > 0 {
+                    assert!(height >= NAV_ICON_SIZE + layout.label_height() + 8);
+                }
+                bottom = y + height;
+            }
+            assert!(bottom + 8 <= layout.bottom() - NAV_FOOTER);
             assert!(layout.days_x() >= layout.left() + PAD + 200);
             assert!(ACTION_Y + CONTROL_HEIGHT + PAD <= layout.bottom());
             assert!(

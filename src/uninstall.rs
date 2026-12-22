@@ -21,6 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 use crate::system::{self, wide};
 
+mod locks;
+pub(crate) use locks::Blockers;
 pub(crate) mod portable;
 pub(crate) mod storage;
 
@@ -301,29 +303,46 @@ fn read(id: Id) -> Option<App> {
     })
 }
 
-pub struct AppIcon(HICON, Option<crate::visuals::IconImage>);
-impl AppIcon {
-    pub fn new(handle: HICON) -> Self {
-        Self(handle, crate::visuals::IconImage::new(handle))
-    }
-    pub fn draw(&self, dc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, size: i32) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
-        if !self
-            .1
-            .as_ref()
-            .is_some_and(|image| image.draw(dc, x, y, size))
-        {
-            unsafe {
-                DrawIconEx(dc, x, y, self.0, size, size, 0, null_mut(), DI_NORMAL);
-            }
+// Only transfer ownership of extracted Win32 handles. Rasterization and
+// all GDI+ resources stay on the UI thread, even when the window closes.
+pub struct IconHandle(usize);
+impl Drop for IconHandle {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyIcon(self.0 as HICON);
         }
     }
 }
 
-impl Drop for AppIcon {
-    fn drop(&mut self) {
-        unsafe {
-            DestroyIcon(self.0);
+pub struct AppIcon(
+    IconHandle,
+    std::cell::OnceCell<Option<crate::visuals::IconImage>>,
+);
+impl From<IconHandle> for AppIcon {
+    fn from(handle: IconHandle) -> Self {
+        Self(handle, std::cell::OnceCell::new())
+    }
+}
+
+impl IconHandle {
+    pub fn from_owned(handle: HICON) -> Self {
+        Self(handle as usize)
+    }
+}
+
+impl AppIcon {
+    pub fn draw(&self, dc: windows_sys::Win32::Graphics::Gdi::HDC, x: i32, y: i32, size: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx};
+        let handle = self.0.0 as HICON;
+        if !self
+            .1
+            .get_or_init(|| crate::visuals::IconImage::new(handle))
+            .as_ref()
+            .is_some_and(|image| image.draw(dc, x, y, size))
+        {
+            unsafe {
+                DrawIconEx(dc, x, y, handle, size, size, 0, null_mut(), DI_NORMAL);
+            }
         }
     }
 }
@@ -339,6 +358,10 @@ fn parse_icon(value: &str) -> (&str, i32) {
 }
 
 pub(crate) fn extract_icon(path: &Path, index: i32, size: i32) -> Option<AppIcon> {
+    extract_handle(path, index, size).map(Into::into)
+}
+
+fn extract_handle(path: &Path, index: i32, size: i32) -> Option<IconHandle> {
     use std::os::windows::ffi::OsStrExt;
     if !path.is_absolute()
         || !matches!(path.components().next(),
@@ -364,7 +387,7 @@ pub(crate) fn extract_icon(path: &Path, index: i32, size: i32) -> Option<AppIcon
             if size <= 32 { 32 } else { 48 },
         );
     }
-    (!handle.is_null()).then(|| AppIcon::new(handle))
+    (!handle.is_null()).then(|| IconHandle(handle as usize))
 }
 
 impl App {
@@ -372,12 +395,12 @@ impl App {
         self.portable_exe.is_some()
     }
 
-    pub fn load_icon(&self, size: i32) -> Option<AppIcon> {
+    pub fn load_icon(&self, size: i32) -> Option<IconHandle> {
         if let Some(exe) = self.portable_exe.as_deref() {
-            return extract_icon(exe, 0, size);
+            return extract_handle(exe, 0, size);
         }
         let (file, index) = parse_icon(&self.display_icon);
-        if let Some(icon) = extract_icon(Path::new(&expand(file)), index, size) {
+        if let Some(icon) = extract_handle(Path::new(&expand(file)), index, size) {
             return Some(icon);
         }
         if self.location.is_absolute()
@@ -412,7 +435,7 @@ impl App {
             });
             if let Some(icon) = executables
                 .iter()
-                .find_map(|path| extract_icon(path, 0, size))
+                .find_map(|path| extract_handle(path, 0, size))
             {
                 return Some(icon);
             }
@@ -500,7 +523,14 @@ pub fn enrich_metadata(apps: &mut [App]) {
             let roots = &roots;
             scope.spawn(move || {
                 for app in group {
-                    app.folder = metadata_directory(app, roots);
+                    if let Some(sdk) = dotnet_sdk_directory(app) {
+                        // The bundle estimate includes shared runtimes and packs.
+                        // Measure only this SDK version via the normal size pass.
+                        app.folder = Some(sdk);
+                        app.size_bytes = None;
+                    } else {
+                        app.folder = metadata_directory(app, roots);
+                    }
                     app.install_drive = app.folder.as_deref().and_then(disk_letter);
                 }
             });
@@ -566,6 +596,7 @@ fn scan_workers() -> usize {
 // Workers share subdirectories, not entire trees. A single large cache can
 // keep the pool busy even when all the other application sizes are complete.
 pub(crate) fn walk_directories<T: Send>(
+    full_drive: bool,
     mut roots: Vec<T>,
     stop: &std::sync::atomic::AtomicBool,
     visit: impl Fn(T, &mut Vec<T>) + Sync,
@@ -577,7 +608,23 @@ pub(crate) fn walk_directories<T: Send>(
     roots.reverse();
     let queue = Mutex::new((roots, 0usize));
     let ready = Condvar::new();
-    let run = || {
+    let run = |extra| {
+        if extra {
+            // Let the first frame and background app sizing run without saturating
+            // the machine. Finish or cancel a short walk without waiting for the ramp.
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            let delay = Duration::from_millis(150);
+            let _waiting = ready
+                .wait_timeout_while(queue.lock().unwrap(), delay, |state| {
+                    (!state.0.is_empty() || state.1 != 0) && !stop.load(Ordering::Relaxed)
+                })
+                .unwrap();
+        }
         let mut children = Vec::new();
         loop {
             let task = {
@@ -605,10 +652,15 @@ pub(crate) fn walk_directories<T: Send>(
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..scan_workers() {
-            scope.spawn(run);
+        let workers = if full_drive {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(12))
+        } else {
+            scan_workers()
+        };
+        for i in 1..workers {
+            scope.spawn(move || run(workers > 8 && i >= 4));
         }
-        run();
+        run(false);
     });
 }
 
@@ -677,6 +729,64 @@ fn local_date(time: FILETIME) -> Option<String> {
     ))
 }
 
+fn sdk_identity(app: &App) -> Option<(&str, &str)> {
+    if !app.publisher.eq_ignore_ascii_case("Microsoft Corporation") {
+        return None;
+    }
+    let (version, arch) = app
+        .name
+        .strip_prefix("Microsoft .NET SDK ")?
+        .strip_suffix(')')?
+        .rsplit_once(" (")?;
+    semver::Version::parse(version).ok()?;
+    matches!(arch, "x64" | "x86" | "arm64").then_some((version, arch))
+}
+
+fn dotnet_sdk_directory(app: &App) -> Option<PathBuf> {
+    let (version, arch) = sdk_identity(app)?;
+    let key = format!(r"SOFTWARE\dotnet\Setup\InstalledVersions\{arch}");
+    let registry = [KEY_WOW64_32KEY, KEY_WOW64_64KEY]
+        .into_iter()
+        .filter_map(|view| {
+            let root = open_key(HKEY_LOCAL_MACHINE, &key, KEY_QUERY_VALUE | view)?;
+            Some(PathBuf::from(root.text("InstallLocation")))
+        });
+    let default = match arch {
+        "x86" => Some("ProgramFiles(x86)"),
+        "x64" if cfg!(target_arch = "x86_64") => Some("ProgramFiles"),
+        "arm64" if cfg!(target_arch = "aarch64") => Some("ProgramFiles"),
+        _ => None,
+    }
+    .and_then(std::env::var_os)
+    .map(|base| PathBuf::from(base).join("dotnet"));
+    registry
+        .chain(default)
+        .map(|root| root.join("sdk").join(version))
+        .find(|path| {
+            is_fixed_disk(path)
+                && local_directory(path, 3)
+                && local_file_hint(&path.join("dotnet.dll")).is_some()
+        })
+}
+
+// An installer and its cached icon can share a directory named after the
+// uninstall key. That directory does not contain the installed program.
+fn package_cache(path: &Path) -> bool {
+    path.ancestors().any(|p| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Package Cache"))
+            && p.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|n| n.eq_ignore_ascii_case("ProgramData"))
+    })
+}
+
+impl App {
+    pub fn install_location(&self) -> Option<&Path> {
+        (self.location.is_absolute() && !package_cache(&self.location)).then_some(&self.location)
+    }
+}
+
 fn metadata_directory(app: &App, roots: &[PathBuf]) -> Option<PathBuf> {
     let suitable = |path: &Path| {
         let name = path
@@ -696,6 +806,7 @@ fn metadata_directory(app: &App, roots: &[PathBuf]) -> Option<PathBuf> {
             "Temp",
         ];
         is_fixed_disk(path)
+            && !package_cache(path)
             && !roots.iter().any(|root| same_path(root, path))
             && !reserved.iter().any(|part| name.eq_ignore_ascii_case(part))
             && local_directory(path, 1)
@@ -820,6 +931,7 @@ fn directory_sizes<'a>(
         .collect();
     let totals: Vec<_> = (0..jobs.len()).map(|_| Mutex::new(Some(0u64))).collect();
     walk_directories(
+        false,
         jobs,
         &AtomicBool::new(false),
         |(index, dir, expires), children| {
@@ -949,6 +1061,8 @@ fn spawn_registered(path: &Path, args: &[String]) -> io::Result<()> {
     match Command::new(path).args(args).spawn() {
         Ok(_) => Ok(()),
         Err(error) if error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) => {
+            let _com = system::shell_apartment()
+                .map_err(|code| io::Error::from_raw_os_error(code as i32))?;
             let parameters = args
                 .iter()
                 .map(|arg| quote_arg(arg))
@@ -1495,6 +1609,9 @@ fn protected_folder(folder: &Path, direct: bool) -> bool {
     {
         return true;
     }
+    let Ok(_com) = system::shell_apartment() else {
+        return true;
+    };
     for id in [
         CSIDL_DESKTOPDIRECTORY,
         CSIDL_COMMON_DESKTOPDIRECTORY,
@@ -1581,68 +1698,145 @@ impl Removal {
         }
     }
 
-    pub fn run(&self, parent: HWND) -> io::Result<()> {
+    pub fn run(&self, parent: HWND, approved: Option<&Blockers>) -> io::Result<Option<Blockers>> {
         let registered = installed();
-        recycle_checked(parent, self.path(), self.kind, || {
-            Self::review(&self.source, &registered, self.kind).as_ref() == Some(self)
-        })
+        let valid = || Self::review(&self.source, &registered, self.kind).as_ref() == Some(self);
+        let blocked = inspect_removal(self.path(), self.kind, &valid)?;
+        if !blocked.is_empty() {
+            let owners = Blockers::find(&blocked)?;
+            if approved != Some(&owners) {
+                return Ok(Some(owners));
+            }
+            if !valid() {
+                return Err(io::Error::other("待移除的目标已变化，请重新核对"));
+            }
+            owners.close().map_err(|e| {
+                io::Error::other(format!("无法关闭占用程序，请手动退出后重试\n\n{e}"))
+            })?;
+            // Closing an app can flush files, replace the target or spawn a new owner.
+            // Revalidate the whole plan; never carry consent into a second shutdown.
+            let remaining = inspect_removal(self.path(), self.kind, &valid)?;
+            if let Some(file) = remaining.first() {
+                return Err(io::Error::other(format!(
+                    "文件仍被占用，请退出相关软件后重试\n\n{}",
+                    file.display()
+                )));
+            }
+        }
+        send_to_bin(parent, self.path())?;
+        Ok(None)
     }
 }
 
 fn recycle(parent: HWND, path: &Path) -> io::Result<()> {
-    recycle_checked(parent, path, RemovalKind::Folder, || clean_directory(path))
+    let blocked = inspect_removal(path, RemovalKind::Folder, &|| clean_directory(path))?;
+    if let Some(file) = blocked.first() {
+        return Err(io::Error::other(format!(
+            "请先退出占用此文件的软件\n\n{}",
+            file.display()
+        )));
+    }
+    send_to_bin(parent, path)
 }
 
-fn recycle_checked(
-    parent: HWND,
+fn inspect_removal(
     path: &Path,
     kind: RemovalKind,
-    check: impl Fn() -> bool,
-) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    check: &impl Fn() -> bool,
+) -> io::Result<Vec<PathBuf>> {
     if !check() {
-        return Err(io::Error::other("待删除的目标已变化"));
+        return Err(io::Error::other("待移除的目标已变化，请重新核对"));
     }
-    // Legacy Shell file operations do not offer a reparse traversal guarantee.
+    let mut blocked = Vec::new();
     let mut directories = Vec::new();
-    if kind != RemovalKind::File {
+    if kind == RemovalKind::File {
+        if locks::blocked(path) {
+            blocked.push(path.to_owned());
+        }
+    } else {
         directories.push(path.to_path_buf());
     }
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
-            let meta = fs::symlink_metadata(entry.path())?;
+            let meta = entry.metadata()?;
             if meta.file_attributes() & REPARSE_POINT != 0 {
                 return Err(io::Error::other("目录含符号链接或联接点，无法安全回收"));
             }
             if meta.is_dir() {
                 directories.push(entry.path());
+            } else if locks::blocked(&entry.path()) {
+                if blocked.len() == 512 {
+                    return Err(io::Error::other("被占用的文件过多，请先关闭相关软件再重试"));
+                }
+                blocked.push(entry.path());
             }
         }
     }
     if !check() {
-        return Err(io::Error::other("待删除的目标已变化"));
+        return Err(io::Error::other("待移除的目标已变化，请重新核对"));
     }
+    Ok(blocked)
+}
+
+fn send_to_bin(parent: HWND, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let _com =
+        system::shell_apartment().map_err(|code| io::Error::from_raw_os_error(code as i32))?;
     // The shell takes a double-NUL-terminated path list.
     let units: Vec<_> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     let mut options = SHFILEOPSTRUCTW {
         hwnd: parent,
         wFunc: FO_DELETE,
         pFrom: units.as_ptr(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16,
+        // Stele already confirmed the exact target. Keep the Shell's exception
+        // for irreversible deletion if the volume cannot recycle this item.
+        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI | FOF_WANTNUKEWARNING | FOF_NO_CONNECTED_ELEMENTS)
+            as u16,
         ..unsafe { std::mem::zeroed() }
     };
     let code = unsafe { SHFileOperationW(&mut options) };
-    if code == 0 && options.fAnyOperationsAborted == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("未能移除 {}", path.display())))
+    if code == 0 && options.fAnyOperationsAborted == 0 && !path.try_exists()? {
+        return Ok(());
     }
+    let reason = match code {
+        0 | 0x75 | 0x4c7 => "回收已取消或未完成",
+        5 => "没有足够的权限移除此项目",
+        32 | 33 => "项目仍被占用，请退出相关程序后重试",
+        0x79 | 0x81 | 0xce => "文件路径过长",
+        0x71a => "Windows 回收请求已取消或超时，请重试",
+        _ => "Windows 无法完成回收",
+    };
+    Err(io::Error::other(format!(
+        "{reason}（0x{code:X}）\n\n{}",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_version_identifies_installation_not_cached_bundle() {
+        let mut app = sample_app(
+            "Microsoft .NET SDK 10.0.404 (x64)",
+            'C',
+            Some(1236277 * 1024),
+        );
+        app.publisher = "Microsoft Corporation".into();
+        app.location = PathBuf::from(r"C:\ProgramData\Package Cache\{123}");
+        assert_eq!(sdk_identity(&app), Some(("10.0.404", "x64")));
+        assert!(app.install_location().is_none());
+        assert!(package_cache(Path::new(
+            r"C:\PROGRAMDATA\Package Cache\{123}\setup.exe"
+        )));
+        assert!(!package_cache(Path::new(
+            r"C:\Program Files\dotnet\sdk\10.0.404"
+        )));
+        app.name = r"Microsoft .NET SDK ..\Other (x64)".into();
+        assert!(sdk_identity(&app).is_none());
+    }
 
     #[test]
     fn directory_totals_are_independent_and_never_partial() {
